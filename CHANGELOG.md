@@ -1,3 +1,7 @@
+## Unreleased
+
+* Support `ImageFormatGroup.yuv420` image streams on macOS, as `camera` on iOS (`camera_avfoundation`) does. The requested `imageFormatGroup` was previously ignored and frames were always BGRA. With `yuv420` the camera captures bi-planar 4:2:0 video range (NV12), and stream frames have the iOS layout: `format.raw` is `875704438`, `planes[0]` is the full-resolution luma (Y) plane and `planes[1]` the interleaved CbCr plane at half resolution. Frames are 1.5 instead of 4 bytes per pixel, and apps that only need grayscale can use the Y plane directly. Both the FFI fast path and the MethodChannel fallback deliver it, and the preview, photos and recording work unchanged. Linux and Windows still stream BGRA whatever the request, and the default stays BGRA everywhere.
+
 ## 2.0.0
 
 * **Breaking:** image stream frames on Linux and Windows are now BGRA, matching their reported `ImageFormatGroup.bgra8888`, macOS, and `camera` on iOS (#9, #11, thanks @wantroba for the report). They were previously RGBA while still reported as `bgra8888` (only `format.raw` said `'RGBA'`), so code written for iOS/macOS saw red and blue swapped. **Migration:** remove any Linux/Windows RGBA workaround, such as choosing BGRA only when `Platform.isMacOS`, or `ChannelOrder.rgba` / `ChannelOrder.rgb` with `numChannels: 4` in `package:image`. Decode every desktop platform as BGRA (or, to support both 1.x and 2.x, treat the frame as RGBA only when `format.raw == 'RGBA'`), using `planes[0].bytesPerRow` as the row stride.

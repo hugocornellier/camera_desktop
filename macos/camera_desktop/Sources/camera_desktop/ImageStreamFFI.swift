@@ -9,11 +9,18 @@ class ImageStreamFFI {
     //   int32_t width (4 bytes, offset 8)
     //   int32_t height (4 bytes, offset 12)
     //   int32_t bytes_per_row (4 bytes, offset 16)
-    //   int32_t format (4 bytes, offset 20) -- 0=BGRA, 1=RGBA
+    //   int32_t format (4 bytes, offset 20) -- 0=BGRA, 1=RGBA, 2=NV12
     //   int32_t ready (4 bytes, offset 24) -- 1=ready for Dart, 0=being written
-    //   int32_t _pad (4 bytes, offset 28)
+    //   int32_t plane1_bytes_per_row (4 bytes, offset 28) -- NV12 only, else 0
     //   uint8_t pixels[] (offset 32)
+    //
+    // BGRA: one plane of bytes_per_row * height bytes.
+    // NV12 (kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange): the Y plane
+    // (bytes_per_row * height bytes), immediately followed by the interleaved
+    // CbCr plane (plane1_bytes_per_row * ((height + 1) / 2) bytes).
     static let headerSize = 32
+    static let formatBGRA: Int32 = 0
+    static let formatNV12: Int32 = 2
 
     private var buffers: (UnsafeMutableRawPointer?, UnsafeMutableRawPointer?) = (nil, nil)
     private var bufferSizes: (Int, Int) = (0, 0)
@@ -119,11 +126,34 @@ class ImageStreamFFI {
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
-        guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)
-        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
-        let dataSize = bytesPerRow * height
+
+        // (source, bytes) of each plane, copied back to back.
+        var planes: [(UnsafeRawPointer, Int)] = []
+        let format: Int32
+        let bytesPerRow: Int
+        var plane1BytesPerRow = 0
+        if CVPixelBufferIsPlanar(pixelBuffer) {
+            guard CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                  CVPixelBufferGetPlaneCount(pixelBuffer) == 2,
+                  let y = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0),
+                  let cbcr = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1)
+            else { return }
+            format = ImageStreamFFI.formatNV12
+            bytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+            plane1BytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1)
+            planes = [
+                (UnsafeRawPointer(y), bytesPerRow * height),
+                (UnsafeRawPointer(cbcr), plane1BytesPerRow * ((height + 1) / 2)),
+            ]
+        } else {
+            guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
+            format = ImageStreamFFI.formatBGRA
+            bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+            planes = [(UnsafeRawPointer(baseAddress), bytesPerRow * height)]
+        }
+        let dataSize = planes.reduce(0) { $0 + $1.1 }
         let totalSize = ImageStreamFFI.headerSize + dataSize
 
         // Resize back buffer if needed, hold lock for the pointer swap only.
@@ -149,14 +179,19 @@ class ImageStreamFFI {
 
         // Write to back buffer, no lock held during memcpy
         buf.storeBytes(of: Int32(0), toByteOffset: 24, as: Int32.self) // ready=0
-        memcpy(buf.advanced(by: ImageStreamFFI.headerSize), baseAddress, dataSize)
+        var offset = ImageStreamFFI.headerSize
+        for (source, count) in planes {
+            memcpy(buf.advanced(by: offset), source, count)
+            offset += count
+        }
 
         sequence += 1
         buf.storeBytes(of: sequence, toByteOffset: 0, as: Int64.self)
         buf.storeBytes(of: Int32(width), toByteOffset: 8, as: Int32.self)
         buf.storeBytes(of: Int32(height), toByteOffset: 12, as: Int32.self)
         buf.storeBytes(of: Int32(bytesPerRow), toByteOffset: 16, as: Int32.self)
-        buf.storeBytes(of: Int32(0), toByteOffset: 20, as: Int32.self) // format=BGRA
+        buf.storeBytes(of: format, toByteOffset: 20, as: Int32.self)
+        buf.storeBytes(of: Int32(plane1BytesPerRow), toByteOffset: 28, as: Int32.self)
         buf.storeBytes(of: Int32(1), toByteOffset: 24, as: Int32.self) // ready=1
 
         // Swap front/back and invoke callback (a native no-op symbol) under

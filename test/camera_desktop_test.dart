@@ -420,6 +420,110 @@ void main() {
       },
     );
 
+    test('initializeCamera sends the requested imageFormatGroup', () async {
+      const description = CameraDescription(
+        name: 'Test Camera (/dev/video0)',
+        lensDirection: CameraLensDirection.external,
+        sensorOrientation: 0,
+      );
+      final cameraId = await plugin.createCameraWithSettings(
+        description,
+        const MediaSettings(resolutionPreset: ResolutionPreset.high),
+      );
+
+      await plugin.initializeCamera(cameraId);
+      await plugin.initializeCamera(
+        cameraId,
+        imageFormatGroup: ImageFormatGroup.yuv420,
+      );
+
+      final initializeArgs = [
+        for (final call in log)
+          if (call.method == 'initialize') call.arguments as Map,
+      ];
+      expect(initializeArgs, [
+        {'cameraId': cameraId, 'imageFormatGroup': 'unknown'},
+        {'cameraId': cameraId, 'imageFormatGroup': 'yuv420'},
+      ]);
+    });
+
+    test('planar fallback frames are delivered as yuv420 with a Y and an '
+        'interleaved CbCr plane, like camera_avfoundation', () async {
+      const description = CameraDescription(
+        name: 'Test Camera (/dev/video0)',
+        lensDirection: CameraLensDirection.external,
+        sensorOrientation: 0,
+      );
+      final cameraId = await plugin.createCameraWithSettings(
+        description,
+        const MediaSettings(resolutionPreset: ResolutionPreset.high),
+      );
+
+      final frames = <CameraImageData>[];
+      final subscription = plugin
+          .onStreamedFrameAvailable(cameraId)
+          .listen(frames.add);
+      await Future<void>.delayed(Duration.zero);
+
+      // 3x3 frame: padded 4-byte Y rows, and 2x2 CbCr samples of 2 bytes in
+      // padded 8-byte rows.
+      final y = Uint8List.fromList(List<int>.generate(12, (i) => 16 + i));
+      final cbcr = Uint8List.fromList(List<int>.generate(16, (i) => 128 + i));
+      await _sendNativeCall(
+        channel,
+        MethodCall('imageStreamFrame', <String, Object>{
+          'cameraId': cameraId,
+          'width': 3,
+          'height': 3,
+          'formatCode': 875704438,
+          'planes': <Object>[
+            <String, Object>{
+              'bytes': y,
+              'bytesPerRow': 4,
+              'width': 3,
+              'height': 3,
+            },
+            <String, Object>{
+              'bytes': cbcr,
+              'bytesPerRow': 8,
+              'width': 2,
+              'height': 2,
+            },
+          ],
+        }),
+      );
+      // Unknown planar layouts are dropped rather than mislabelled.
+      await _sendNativeCall(
+        channel,
+        MethodCall('imageStreamFrame', <String, Object>{
+          'cameraId': cameraId,
+          'width': 3,
+          'height': 3,
+          'formatCode': 1234,
+          'planes': <Object>[],
+        }),
+      );
+
+      expect(frames, hasLength(1));
+      final frame = frames.single;
+      expect(frame.format.group, ImageFormatGroup.yuv420);
+      expect(frame.format.raw, 875704438);
+      expect(frame.width, 3);
+      expect(frame.height, 3);
+      expect(frame.planes, hasLength(2));
+      final [yPlane, cbcrPlane] = frame.planes;
+      expect(yPlane.bytes, y);
+      expect(yPlane.bytesPerRow, 4);
+      expect(yPlane.bytesPerPixel, 1);
+      expect((yPlane.width, yPlane.height), (3, 3));
+      expect(cbcrPlane.bytes, cbcr);
+      expect(cbcrPlane.bytesPerRow, 8);
+      expect(cbcrPlane.bytesPerPixel, 2);
+      expect((cbcrPlane.width, cbcrPlane.height), (2, 2));
+
+      await subscription.cancel();
+    });
+
     test('cancelling while startImageStream is in flight stops the stream '
         'with its real handle and never starts a poller', () async {
       final startCompleter = Completer<Object?>();

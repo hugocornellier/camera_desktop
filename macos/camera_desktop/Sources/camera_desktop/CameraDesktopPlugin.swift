@@ -213,7 +213,10 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
 
     private func handleInitialize(call: FlutterMethodCall, result: @escaping FlutterResult) {
         guard let session = findSession(call: call, result: result) else { return }
-        session.initialize(result: result)
+        let args = call.arguments as? [String: Any]
+        let pixelFormat = CameraSession.pixelFormat(
+            forImageFormatGroup: args?["imageFormatGroup"] as? String)
+        session.initialize(pixelFormat: pixelFormat, result: result)
     }
 
     private func handleTakePicture(call: FlutterMethodCall, result: @escaping FlutterResult) {

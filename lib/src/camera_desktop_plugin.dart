@@ -130,6 +130,12 @@ class CameraDesktopPlugin extends CameraPlatform {
         if (controller != null && !controller.isClosed) {
           final width = args['width']! as int;
           final height = args['height']! as int;
+          final planes = args['planes'] as List<Object?>?;
+          if (planes != null) {
+            final frame = _planarFrame(args, width, height, planes);
+            if (frame != null) controller.add(frame);
+            return;
+          }
           final bytesPerRow = args['bytesPerRow'] as int? ?? (width * 4);
           final bytes = args['bytes']! as Uint8List;
           controller.add(
@@ -153,6 +159,30 @@ class CameraDesktopPlugin extends CameraPlatform {
           );
         }
     }
+  }
+
+  /// Builds an NV12 MethodChannel fallback frame (`formatCode` + two
+  /// `planes`, sent by macOS for `ImageFormatGroup.yuv420`), or returns null
+  /// for any other planar layout.
+  static CameraImageData? _planarFrame(
+    Map<Object?, Object?> args,
+    int width,
+    int height,
+    List<Object?> planes,
+  ) {
+    if (args['formatCode'] != nv12VideoRangeFormatCode || planes.length != 2) {
+      return null;
+    }
+    final y = planes[0]! as Map<Object?, Object?>;
+    final cbcr = planes[1]! as Map<Object?, Object?>;
+    return nv12CameraImage(
+      width: width,
+      height: height,
+      yBytes: y['bytes']! as Uint8List,
+      yBytesPerRow: y['bytesPerRow']! as int,
+      cbcrBytes: cbcr['bytes']! as Uint8List,
+      cbcrBytesPerRow: cbcr['bytesPerRow']! as int,
+    );
   }
 
   /// Filters the global event stream to events for a specific [cameraId].
@@ -248,7 +278,7 @@ class CameraDesktopPlugin extends CameraPlatform {
     try {
       final result = await _channel.invokeMapMethod<String, dynamic>(
         'initialize',
-        {'cameraId': cameraId},
+        {'cameraId': cameraId, 'imageFormatGroup': imageFormatGroup.name()},
       );
       _eventStreamController.add(
         CameraInitializedEvent(
