@@ -172,16 +172,14 @@ you draw from stream coordinates on top of the Windows preview.
 
 ## Image Stream Format
 
-Frames from `startImageStream` use the same format on every desktop platform,
-matching `camera` on iOS and macOS:
+By default, frames from `startImageStream` use the same format on every desktop
+platform, matching `camera` on iOS and macOS:
 
 - `image.format.group` is `ImageFormatGroup.bgra8888` and `image.format.raw` is
   `'BGRA'`.
 - There is a single plane with 4 bytes per pixel in **B, G, R, A** order.
 - Rows can be padded (macOS in particular), so always use
   `planes[0].bytesPerRow` as the row stride rather than `width * 4`.
-- The requested `imageFormatGroup` on `CameraController` is ignored; desktop
-  streams are always BGRA.
 
 With [`package:image`](https://pub.dev/packages/image):
 
@@ -197,6 +195,37 @@ final decoded = img.Image.fromBytes(
   order: img.ChannelOrder.bgra,
 );
 ```
+
+### YUV 4:2:0 on macOS
+
+On macOS, `ImageFormatGroup.yuv420` works as it does with `camera` on iOS
+(`camera_avfoundation`): the camera captures bi-planar 4:2:0 video range
+(NV12, `kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange`), and stream frames
+have the same layout as on iOS.
+
+```dart
+final controller = CameraController(
+  camera,
+  ResolutionPreset.high,
+  imageFormatGroup: ImageFormatGroup.yuv420,
+);
+```
+
+- `image.format.group` is `ImageFormatGroup.yuv420` and `image.format.raw` is
+  `875704438` (`'420v'`).
+- `planes[0]` is the luma (Y) plane, one byte per pixel at full resolution. It
+  is a grayscale image, ready for computer vision without color conversion.
+- `planes[1]` is the interleaved chroma (Cb, Cr) plane at half the width and
+  height, 2 bytes per sample.
+- Use each plane's `bytesPerRow` as its row stride.
+
+Frames are a third of the size of BGRA (1.5 instead of 4 bytes per pixel),
+and the camera produces 4:2:0 natively, so no conversion happens on capture.
+The preview, `takePicture` and video recording work the same in either format.
+
+Linux and Windows ignore the requested `imageFormatGroup` and stream BGRA, so
+check `image.format.group` when supporting several platforms. Other groups
+(`jpeg`, `nv21`) fall back to BGRA everywhere, as on iOS.
 
 ## Platform Capabilities
 

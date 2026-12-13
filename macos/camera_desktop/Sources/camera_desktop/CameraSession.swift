@@ -47,6 +47,14 @@ class CameraSession: NSObject {
         set { flagsLock.lock(); _imageStreaming = newValue; flagsLock.unlock() }
     }
 
+    /// Pixel format of the video output, chosen by `initialize`'s
+    /// `imageFormatGroup` (BGRA unless `yuv420` is requested).
+    private var pixelFormat: OSType = kCVPixelFormatType_32BGRA
+
+    private var pixelFormatName: String {
+        pixelFormat == kCVPixelFormatType_32BGRA ? "BGRA" : "NV12"
+    }
+
     private var actualWidth: Int = 0
     private var actualHeight: Int = 0
     private var firstFrameReceived = false
@@ -86,8 +94,17 @@ class CameraSession: NSObject {
 
     // MARK: - Initialization
 
+    /// Maps a Dart `ImageFormatGroup` name to the video output's pixel format,
+    /// like `camera_avfoundation`: `yuv420` selects 4:2:0 bi-planar video range
+    /// (NV12); anything else, including `unknown` and unsupported groups,
+    /// selects BGRA.
+    static func pixelFormat(forImageFormatGroup group: String?) -> OSType {
+        group == "yuv420" ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA
+    }
+
     /// Initializes the AVCaptureSession. Responds asynchronously when the first frame arrives.
-    func initialize(result: @escaping FlutterResult) {
+    func initialize(pixelFormat: OSType = kCVPixelFormatType_32BGRA, result: @escaping FlutterResult) {
+        self.pixelFormat = pixelFormat
         AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
             guard let self = self else { return }
             if !granted {
@@ -159,7 +176,7 @@ class CameraSession: NSObject {
             guard canAdd else {
                 DispatchQueue.main.async {
                     result(FlutterError(code: "input_failed",
-                                        message: "canAddInput returned false for device=\(device.uniqueID) preset=\(chosenPreset.rawValue) format=BGRA",
+                                        message: "canAddInput returned false for device=\(device.uniqueID) preset=\(chosenPreset.rawValue) format=\(self.pixelFormatName)",
                                         details: nil))
                 }
                 return
@@ -195,14 +212,14 @@ class CameraSession: NSObject {
         let vOutput = AVCaptureVideoDataOutput()
         vOutput.alwaysDiscardsLateVideoFrames = true
         vOutput.videoSettings = [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
         ]
         vOutput.setSampleBufferDelegate(self, queue: captureQueue)
         let canAddOutput = session.canAddOutput(vOutput)
         guard canAddOutput else {
             DispatchQueue.main.async {
                 result(FlutterError(code: "output_failed",
-                                    message: "canAddOutput returned false for device=\(device.uniqueID) preset=\(chosenPreset.rawValue) format=BGRA",
+                                    message: "canAddOutput returned false for device=\(device.uniqueID) preset=\(chosenPreset.rawValue) format=\(self.pixelFormatName)",
                                     details: nil))
             }
             return
@@ -230,7 +247,7 @@ class CameraSession: NSObject {
                 heldForFormat = true
             }
             vOutput.videoSettings = [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
                 kCVPixelBufferWidthKey as String: Int(target.width),
                 kCVPixelBufferHeightKey as String: Int(target.height),
             ]
@@ -575,24 +592,48 @@ extension CameraSession: AVCaptureVideoDataOutputSampleBufferDelegate,
             if imageStreamFFI.hasCallback {
                 imageStreamFFI.writeFrame(pixelBuffer: pixelBuffer, cameraId: cameraId)
             } else {
-                CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
-                defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
-                guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
-                let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
-                let dataSize = bytesPerRow * height
-                let data = Data(bytes: baseAddress, count: dataSize)
-                let capturedBytesPerRow = bytesPerRow
-                DispatchQueue.main.async { [weak self] in
-                    guard let self = self else { return }
-                    self.methodChannel?.invokeMethod("imageStreamFrame", arguments: [
-                        "cameraId": self.cameraId,
-                        "width": width,
-                        "height": height,
-                        "bytesPerRow": capturedBytesPerRow,
-                        "bytes": FlutterStandardTypedData(bytes: data),
-                    ])
-                }
+                sendFrameOverMethodChannel(pixelBuffer, width: width, height: height)
             }
+        }
+    }
+
+    /// Image stream fallback when the FFI fast path is unavailable: copies the
+    /// frame into a MethodChannel message. Packed (BGRA) frames send one
+    /// `bytes`/`bytesPerRow` pair; planar (NV12) frames send `formatCode` and a
+    /// `planes` list, like `camera_avfoundation`.
+    private func sendFrameOverMethodChannel(_ pixelBuffer: CVPixelBuffer, width: Int, height: Int) {
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        var arguments: [String: Any] = [
+            "cameraId": cameraId,
+            "width": width,
+            "height": height,
+        ]
+        if CVPixelBufferIsPlanar(pixelBuffer) {
+            var planes: [[String: Any]] = []
+            for i in 0..<CVPixelBufferGetPlaneCount(pixelBuffer) {
+                guard let base = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, i) else { return }
+                let bytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, i)
+                let planeHeight = CVPixelBufferGetHeightOfPlane(pixelBuffer, i)
+                planes.append([
+                    "bytes": FlutterStandardTypedData(
+                        bytes: Data(bytes: base, count: bytesPerRow * planeHeight)),
+                    "bytesPerRow": bytesPerRow,
+                    "width": CVPixelBufferGetWidthOfPlane(pixelBuffer, i),
+                    "height": planeHeight,
+                ])
+            }
+            arguments["formatCode"] = Int(CVPixelBufferGetPixelFormatType(pixelBuffer))
+            arguments["planes"] = planes
+        } else {
+            guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
+            let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+            arguments["bytesPerRow"] = bytesPerRow
+            arguments["bytes"] = FlutterStandardTypedData(
+                bytes: Data(bytes: baseAddress, count: bytesPerRow * height))
+        }
+        DispatchQueue.main.async { [weak self] in
+            self?.methodChannel?.invokeMethod("imageStreamFrame", arguments: arguments)
         }
     }
 }
