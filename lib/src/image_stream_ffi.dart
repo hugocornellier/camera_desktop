@@ -67,18 +67,16 @@ typedef _GetBufferNative = Pointer<Void> Function(Int64 streamHandle);
 typedef _GetBufferDart = Pointer<Void> Function(int streamHandle);
 
 /// Native function signature for registering a frame-ready callback.
-typedef _RegisterCallbackNative =
-    Void Function(
-      Int64 streamHandle,
-      Pointer<NativeFunction<Void Function(Int32)>> callback,
-    );
+typedef _RegisterCallbackNative = Void Function(
+  Int64 streamHandle,
+  Pointer<NativeFunction<Void Function(Int32)>> callback,
+);
 
 /// Dart-side function type for [_RegisterCallbackNative].
-typedef _RegisterCallbackDart =
-    void Function(
-      int streamHandle,
-      Pointer<NativeFunction<Void Function(Int32)>> callback,
-    );
+typedef _RegisterCallbackDart = void Function(
+  int streamHandle,
+  Pointer<NativeFunction<Void Function(Int32)>> callback,
+);
 
 /// Native function signature for unregistering a frame-ready callback.
 typedef _UnregisterCallbackNative = Void Function(Int64 streamHandle);
@@ -152,6 +150,24 @@ class ImageStreamFfi implements ImageStreamPoller {
   /// verify the poller actually stops after the stream is torn down.
   @visibleForTesting
   int pollCount = 0;
+
+  /// Test hook run after the pixels are copied and before `ready` and
+  /// `sequence` are re-checked, so a unit test can model native code
+  /// overwriting the buffer while Dart copies it (a torn read).
+  @visibleForTesting
+  void Function()? debugOnPixelsCopied;
+
+  /// Creates a poller that reads the shared buffer returned by [getBuffer]
+  /// instead of the native library, so unit tests can exercise the frame read
+  /// path with a buffer they allocate. Registering and unregistering the
+  /// native callback do nothing.
+  @visibleForTesting
+  factory ImageStreamFfi.forTesting(Pointer<Void> Function() getBuffer) =>
+      ImageStreamFfi._(0, (_) => getBuffer(), (_, _) {}, (_) {}, nullptr);
+
+  /// Polls the shared buffer once, as one tick of the poll timer does.
+  @visibleForTesting
+  void pollOnce() => _pollForFrame();
 
   /// Attempts to set up the FFI image stream.
   ///
@@ -276,6 +292,7 @@ class ImageStreamFfi implements ImageStreamPoller {
         ? Uint8List.fromList((pixelsPtr + plane0Size).asTypedList(plane1Size))
         : null;
 
+    debugOnPixelsCopied?.call();
     if (buf.ready != 1 || buf.sequence != sequence) return;
     _lastSequence = sequence;
 

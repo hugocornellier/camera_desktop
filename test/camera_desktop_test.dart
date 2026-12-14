@@ -524,6 +524,129 @@ void main() {
       await subscription.cancel();
     });
 
+    test('initializeCamera sends the name of every ImageFormatGroup', () async {
+      const description = CameraDescription(
+        name: 'Test Camera (/dev/video0)',
+        lensDirection: CameraLensDirection.external,
+        sensorOrientation: 0,
+      );
+      final cameraId = await plugin.createCameraWithSettings(
+        description,
+        const MediaSettings(resolutionPreset: ResolutionPreset.high),
+      );
+
+      // The macOS side matches these strings exactly
+      // (CameraSession.pixelFormat(forImageFormatGroup:)).
+      const expected = <ImageFormatGroup, String>{
+        ImageFormatGroup.unknown: 'unknown',
+        ImageFormatGroup.yuv420: 'yuv420',
+        ImageFormatGroup.bgra8888: 'bgra8888',
+        ImageFormatGroup.jpeg: 'jpeg',
+        ImageFormatGroup.nv21: 'nv21',
+      };
+      expect(expected.keys, unorderedEquals(ImageFormatGroup.values));
+
+      for (final group in ImageFormatGroup.values) {
+        log.clear();
+        await plugin.initializeCamera(cameraId, imageFormatGroup: group);
+        final call = log.singleWhere((c) => c.method == 'initialize');
+        expect(call.arguments, {
+          'cameraId': cameraId,
+          'imageFormatGroup': expected[group],
+        }, reason: '$group');
+      }
+    });
+
+    test(
+      'planar fallback frames with an unknown format code or the wrong '
+      'plane count are dropped, and valid frames around them still arrive',
+      () async {
+        const description = CameraDescription(
+          name: 'Test Camera (/dev/video0)',
+          lensDirection: CameraLensDirection.external,
+          sensorOrientation: 0,
+        );
+        final cameraId = await plugin.createCameraWithSettings(
+          description,
+          const MediaSettings(resolutionPreset: ResolutionPreset.high),
+        );
+
+        final frames = <CameraImageData>[];
+        final subscription = plugin
+            .onStreamedFrameAvailable(cameraId)
+            .listen(frames.add);
+        await Future<void>.delayed(Duration.zero);
+
+        // 5x4: Y rows padded to 8 bytes, 3x2 CbCr samples in 8-byte rows.
+        final y = Uint8List.fromList(List<int>.generate(32, (i) => 16 + i));
+        final cbcr = Uint8List.fromList(List<int>.generate(16, (i) => 100 + i));
+        Map<String, Object> plane(Uint8List bytes, int w, int h) => {
+          'bytes': bytes,
+          'bytesPerRow': 8,
+          'width': w,
+          'height': h,
+        };
+        Future<void> send(int formatCode, List<Object> planes) =>
+            _sendNativeCall(
+              channel,
+              MethodCall('imageStreamFrame', <String, Object>{
+                'cameraId': cameraId,
+                'width': 5,
+                'height': 4,
+                'formatCode': formatCode,
+                'planes': planes,
+              }),
+            );
+        final yPlane = plane(y, 5, 4);
+        final cbcrPlane = plane(cbcr, 3, 2);
+
+        await send(875704438, [yPlane, cbcrPlane]); // delivered
+        // '420f' (full range): not what yuv420 requests, so not mislabelled.
+        await send(875704422, [yPlane, cbcrPlane]);
+        await send(875704438, [yPlane]); // one plane
+        await send(875704438, [yPlane, cbcrPlane, cbcrPlane]); // three planes
+        await send(875704438, []); // no planes
+        // A packed BGRA fallback frame between them.
+        final bgra = Uint8List.fromList(List<int>.generate(80, (i) => i));
+        await _sendNativeCall(
+          channel,
+          MethodCall('imageStreamFrame', <String, Object>{
+            'cameraId': cameraId,
+            'width': 5,
+            'height': 4,
+            'bytesPerRow': 20,
+            'bytes': bgra,
+          }),
+        );
+        await send(875704438, [yPlane, cbcrPlane]); // delivered
+
+        expect(frames.map((f) => f.format.group), [
+          ImageFormatGroup.yuv420,
+          ImageFormatGroup.bgra8888,
+          ImageFormatGroup.yuv420,
+        ]);
+        for (final frame in [frames[0], frames[2]]) {
+          expect(frame.format.raw, 875704438);
+          expect((frame.width, frame.height), (5, 4));
+          final [yOut, cbcrOut] = frame.planes;
+          expect(yOut.bytes, y);
+          expect((yOut.width, yOut.height, yOut.bytesPerRow), (5, 4, 8));
+          expect(yOut.bytesPerPixel, 1);
+          expect(cbcrOut.bytes, cbcr);
+          expect(
+            (cbcrOut.width, cbcrOut.height, cbcrOut.bytesPerRow),
+            (3, 2, 8),
+          );
+          expect(cbcrOut.bytesPerPixel, 2);
+        }
+        expect(frames[1].format.raw, 'BGRA');
+        expect(frames[1].planes.single.bytes, bgra);
+        expect(frames[1].planes.single.bytesPerRow, 20);
+
+        await subscription.cancel();
+      },
+    );
+
     test('cancelling while startImageStream is in flight stops the stream '
         'with its real handle and never starts a poller', () async {
       final startCompleter = Completer<Object?>();
