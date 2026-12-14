@@ -2,6 +2,9 @@ import Cocoa
 import FlutterMacOS
 import XCTest
 import AVFoundation
+import CoreImage
+import ImageIO
+import Metal
 @testable import camera_desktop
 
 class RunnerTests: XCTestCase {
@@ -97,5 +100,649 @@ class RunnerTests: XCTestCase {
     ffi.writeFrame(pixelBuffer: pixelBuffer, cameraId: 1)
     XCTAssertEqual(ffi.allocatedByteCount, perBuffer,
                    "one buffer is re-allocated after release")
+  }
+}
+
+// MARK: - ImageFormatGroup.yuv420 (NV12) support
+
+/// Synthetic CVPixelBuffers for the NV12 tests: no camera needed.
+enum TestPixelBuffers {
+  static let nv12 = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+
+  /// A pixel buffer of `format`. `alignment` pads rows (0 = CoreVideo's
+  /// default); `ioSurface` backs it with an IOSurface like camera frames,
+  /// which Metal (the Flutter preview) needs.
+  static func make(width: Int, height: Int, format: OSType,
+                   alignment: Int = 0, ioSurface: Bool = false) -> CVPixelBuffer? {
+    var attrs: [String: Any] = [:]
+    if alignment > 0 {
+      attrs[kCVPixelBufferBytesPerRowAlignmentKey as String] = alignment
+    }
+    if ioSurface {
+      attrs[kCVPixelBufferIOSurfacePropertiesKey as String] = [String: Any]()
+      attrs[kCVPixelBufferMetalCompatibilityKey as String] = true
+    }
+    var pb: CVPixelBuffer?
+    let status = CVPixelBufferCreate(kCFAllocatorDefault, width, height, format,
+                                     attrs as CFDictionary, &pb)
+    return status == kCVReturnSuccess ? pb : nil
+  }
+
+  /// Every byte of every plane (row padding included) set to a value that
+  /// differs from its neighbours and from the other plane's.
+  static func fillPattern(_ pb: CVPixelBuffer) {
+    CVPixelBufferLockBaseAddress(pb, [])
+    defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+    for plane in 0..<max(CVPixelBufferGetPlaneCount(pb), 1) {
+      let (base, count, stride) = region(pb, plane)
+      let bytes = base.assumingMemoryBound(to: UInt8.self)
+      for i in 0..<count {
+        bytes[i] = UInt8(truncatingIfNeeded: plane * 101 + i * 7 + i / stride)
+      }
+    }
+  }
+
+  /// Fills an NV12 buffer with one colour.
+  static func fillNV12(_ pb: CVPixelBuffer, y: UInt8, cb: UInt8, cr: UInt8) {
+    CVPixelBufferLockBaseAddress(pb, [])
+    defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+    let (yBase, yCount, _) = region(pb, 0)
+    memset(yBase, Int32(y), yCount)
+    let (cBase, cCount, _) = region(pb, 1)
+    let c = cBase.assumingMemoryBound(to: UInt8.self)
+    for i in stride(from: 0, to: cCount - 1, by: 2) {
+      c[i] = cb
+      c[i + 1] = cr
+    }
+  }
+
+  /// Fills a BGRA buffer with one opaque colour.
+  static func fillBGRA(_ pb: CVPixelBuffer, r: UInt8, g: UInt8, b: UInt8) {
+    CVPixelBufferLockBaseAddress(pb, [])
+    defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+    let (base, count, _) = region(pb, -1)
+    let p = base.assumingMemoryBound(to: UInt8.self)
+    for i in stride(from: 0, to: count - 3, by: 4) {
+      p[i] = b; p[i + 1] = g; p[i + 2] = r; p[i + 3] = 255
+    }
+  }
+
+  /// Tags an NV12 buffer as BT.601 video range, as AVFoundation tags frames.
+  static func tagBT601(_ pb: CVPixelBuffer) {
+    CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey,
+                          kCVImageBufferYCbCrMatrix_ITU_R_601_4, .shouldPropagate)
+    CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey,
+                          kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+    CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey,
+                          kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+  }
+
+  /// (base, bytesPerRow * rows, bytesPerRow) of `plane`, or of the whole
+  /// buffer for -1 / non-planar buffers. The buffer must be locked.
+  static func region(_ pb: CVPixelBuffer, _ plane: Int) -> (UnsafeMutableRawPointer, Int, Int) {
+    if plane < 0 || !CVPixelBufferIsPlanar(pb) {
+      let stride = CVPixelBufferGetBytesPerRow(pb)
+      return (CVPixelBufferGetBaseAddress(pb)!, stride * CVPixelBufferGetHeight(pb), stride)
+    }
+    let stride = CVPixelBufferGetBytesPerRowOfPlane(pb, plane)
+    return (CVPixelBufferGetBaseAddressOfPlane(pb, plane)!,
+            stride * CVPixelBufferGetHeightOfPlane(pb, plane), stride)
+  }
+
+  /// A copy of `plane`'s bytes (rows times bytesPerRow).
+  static func bytes(_ pb: CVPixelBuffer, _ plane: Int) -> [UInt8] {
+    CVPixelBufferLockBaseAddress(pb, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+    let (base, count, _) = region(pb, plane)
+    return Array(UnsafeRawBufferPointer(start: base, count: count))
+  }
+
+  /// BT.601 video range Y, Cb, Cr of an RGB colour.
+  static func ycbcr601(r: Double, g: Double, b: Double) -> (UInt8, UInt8, UInt8) {
+    let y = 16 + (65.738 * r + 129.057 * g + 25.064 * b) / 256
+    let cb = 128 + (-37.945 * r - 74.494 * g + 112.439 * b) / 256
+    let cr = 128 + (112.439 * r - 94.154 * g - 18.285 * b) / 256
+    return (UInt8(y.rounded()), UInt8(cb.rounded()), UInt8(cr.rounded()))
+  }
+
+  /// A video sample buffer holding `pb` at frame `index` of a 30 fps stream.
+  static func sampleBuffer(_ pb: CVPixelBuffer, index: Int) -> CMSampleBuffer? {
+    var format: CMVideoFormatDescription?
+    guard CMVideoFormatDescriptionCreateForImageBuffer(
+      allocator: kCFAllocatorDefault, imageBuffer: pb,
+      formatDescriptionOut: &format) == noErr, let format = format else { return nil }
+    var timing = CMSampleTimingInfo(
+      duration: CMTime(value: 1, timescale: 30),
+      presentationTimeStamp: CMTime(value: CMTimeValue(index), timescale: 30),
+      decodeTimeStamp: .invalid)
+    var sample: CMSampleBuffer?
+    guard CMSampleBufferCreateReadyWithImageBuffer(
+      allocator: kCFAllocatorDefault, imageBuffer: pb, formatDescription: format,
+      sampleTiming: &timing, sampleBufferOut: &sample) == noErr else { return nil }
+    return sample
+  }
+
+  /// The RGB of the centre pixel of `image`, drawn in device RGB (the colour
+  /// space PhotoHandler encodes in).
+  static func centrePixel(_ image: CGImage) -> (Int, Int, Int)? {
+    let w = image.width, h = image.height
+    var data = [UInt8](repeating: 0, count: w * h * 4)
+    let drawn: Bool = data.withUnsafeMutableBytes { raw in
+      guard let ctx = CGContext(
+        data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8,
+        bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+      ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+      return true
+    }
+    guard drawn else { return nil }
+    let i = ((h / 2) * w + w / 2) * 4
+    return (Int(data[i]), Int(data[i + 1]), Int(data[i + 2]))
+  }
+}
+
+/// ImageFormatGroup -> AVCaptureVideoDataOutput pixel format.
+class PixelFormatSelectionTests: XCTestCase {
+
+  func testYuv420SelectsNV12VideoRange() {
+    XCTAssertEqual(CameraSession.pixelFormat(forImageFormatGroup: "yuv420"),
+                   kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+    XCTAssertEqual(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, 875704438,
+                   "the format.raw Dart reports for yuv420 frames")
+  }
+
+  func testEveryOtherGroupSelectsBGRA() {
+    // Every other Dart ImageFormatGroup name, plus no value and near misses.
+    let others: [String?] = ["bgra8888", "jpeg", "nv21", "unknown", nil, "",
+                             "YUV420", "yuv420 ", "nv12", "420v"]
+    for name in others {
+      XCTAssertEqual(CameraSession.pixelFormat(forImageFormatGroup: name),
+                     kCVPixelFormatType_32BGRA, "\(String(describing: name))")
+    }
+  }
+}
+
+/// ImageStreamFFI.writeFrame: the shared buffer Dart reads (see
+/// lib/src/image_stream_ffi.dart).
+class ImageStreamFFINV12Tests: XCTestCase {
+
+  struct Header: Equatable {
+    var sequence: Int64, width: Int32, height: Int32, bytesPerRow: Int32
+    var format: Int32, ready: Int32, plane1BytesPerRow: Int32
+  }
+
+  func header(_ p: UnsafeMutableRawPointer) -> Header {
+    Header(sequence: p.load(fromByteOffset: 0, as: Int64.self),
+           width: p.load(fromByteOffset: 8, as: Int32.self),
+           height: p.load(fromByteOffset: 12, as: Int32.self),
+           bytesPerRow: p.load(fromByteOffset: 16, as: Int32.self),
+           format: p.load(fromByteOffset: 20, as: Int32.self),
+           ready: p.load(fromByteOffset: 24, as: Int32.self),
+           plane1BytesPerRow: p.load(fromByteOffset: 28, as: Int32.self))
+  }
+
+  func payload(_ p: UnsafeMutableRawPointer, offset: Int, count: Int) -> [UInt8] {
+    Array(UnsafeRawBufferPointer(start: p + ImageStreamFFI.headerSize + offset, count: count))
+  }
+
+  /// (width, height, row alignment, IOSurface-backed)
+  let nv12Cases: [(Int, Int, Int, Bool)] = [
+    (2, 2, 0, false), (3, 3, 0, false), (5, 4, 0, false), (4, 5, 0, false),
+    (3, 3, 64, false), (5, 4, 64, false), (33, 17, 64, false), (7, 1, 16, false),
+    (1, 7, 16, false), (640, 480, 0, false), (641, 481, 64, false),
+    (64, 48, 0, true), (33, 17, 0, true), (1280, 720, 0, true), (1920, 1080, 0, true),
+  ]
+
+  func testWriteFrameNV12CopiesHeaderAndBothPlanes() throws {
+    for (w, h, alignment, ioSurface) in nv12Cases {
+      let label = "\(w)x\(h) align \(alignment) ioSurface \(ioSurface)"
+      let pb = try XCTUnwrap(TestPixelBuffers.make(
+        width: w, height: h, format: TestPixelBuffers.nv12,
+        alignment: alignment, ioSurface: ioSurface), label)
+      TestPixelBuffers.fillPattern(pb)
+      XCTAssertEqual(CVPixelBufferGetPlaneCount(pb), 2, label)
+      XCTAssertEqual(CVPixelBufferGetWidthOfPlane(pb, 1), (w + 1) / 2, label)
+      XCTAssertEqual(CVPixelBufferGetHeightOfPlane(pb, 1), (h + 1) / 2, label)
+      let yStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
+      let cStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1)
+      XCTAssertGreaterThanOrEqual(yStride, w, label)
+      XCTAssertGreaterThanOrEqual(cStride, 2 * ((w + 1) / 2), label)
+      let y = TestPixelBuffers.bytes(pb, 0)
+      let cbcr = TestPixelBuffers.bytes(pb, 1)
+      XCTAssertEqual(y.count, yStride * h, label)
+      XCTAssertEqual(cbcr.count, cStride * ((h + 1) / 2), label)
+
+      let ffi = ImageStreamFFI()
+      ffi.writeFrame(pixelBuffer: pb, cameraId: 3)
+      let p = try XCTUnwrap(ffi.getBufferPointer(), label)
+      XCTAssertEqual(header(p), Header(
+        sequence: 1, width: Int32(w), height: Int32(h), bytesPerRow: Int32(yStride),
+        format: ImageStreamFFI.formatNV12, ready: 1, plane1BytesPerRow: Int32(cStride)),
+        label)
+      XCTAssertEqual(ImageStreamFFI.formatNV12, 2)
+      XCTAssertEqual(payload(p, offset: 0, count: y.count), y, "Y plane, \(label)")
+      XCTAssertEqual(payload(p, offset: y.count, count: cbcr.count), cbcr,
+                     "CbCr plane right after Y, \(label)")
+      XCTAssertEqual(ffi.allocatedByteCount,
+                     ImageStreamFFI.headerSize + y.count + cbcr.count, label)
+
+      // The next frame goes to the other buffer with the next sequence.
+      ffi.writeFrame(pixelBuffer: pb, cameraId: 3)
+      let p2 = try XCTUnwrap(ffi.getBufferPointer(), label)
+      XCTAssertNotEqual(p2, p, "front and back buffers swap, \(label)")
+      XCTAssertEqual(header(p2).sequence, 2, label)
+      XCTAssertEqual(payload(p2, offset: y.count, count: cbcr.count), cbcr, label)
+    }
+  }
+
+  func testWriteFrameBGRA() throws {
+    for (w, h, alignment) in [(1, 1, 0), (3, 3, 0), (5, 4, 64), (641, 481, 64), (1920, 1080, 0)] {
+      let label = "\(w)x\(h) align \(alignment)"
+      let pb = try XCTUnwrap(TestPixelBuffers.make(
+        width: w, height: h, format: kCVPixelFormatType_32BGRA, alignment: alignment), label)
+      TestPixelBuffers.fillPattern(pb)
+      let stride = CVPixelBufferGetBytesPerRow(pb)
+      let pixels = TestPixelBuffers.bytes(pb, -1)
+
+      let ffi = ImageStreamFFI()
+      ffi.writeFrame(pixelBuffer: pb, cameraId: 1)
+      let p = try XCTUnwrap(ffi.getBufferPointer(), label)
+      XCTAssertEqual(header(p), Header(
+        sequence: 1, width: Int32(w), height: Int32(h), bytesPerRow: Int32(stride),
+        format: ImageStreamFFI.formatBGRA, ready: 1, plane1BytesPerRow: 0), label)
+      XCTAssertEqual(payload(p, offset: 0, count: pixels.count), pixels, label)
+      XCTAssertEqual(ffi.allocatedByteCount, ImageStreamFFI.headerSize + pixels.count, label)
+    }
+  }
+
+  func testSwitchingFormatsRewritesEveryHeaderField() throws {
+    let nv12 = try XCTUnwrap(TestPixelBuffers.make(
+      width: 64, height: 48, format: TestPixelBuffers.nv12, alignment: 64))
+    let bgra = try XCTUnwrap(TestPixelBuffers.make(
+      width: 32, height: 24, format: kCVPixelFormatType_32BGRA))
+    TestPixelBuffers.fillPattern(nv12)
+    TestPixelBuffers.fillPattern(bgra)
+    let ffi = ImageStreamFFI()
+    // Both back buffers hold an NV12 frame first, so a stale field would show.
+    ffi.writeFrame(pixelBuffer: nv12, cameraId: 1)
+    ffi.writeFrame(pixelBuffer: nv12, cameraId: 1)
+    ffi.writeFrame(pixelBuffer: bgra, cameraId: 1)
+    var p = try XCTUnwrap(ffi.getBufferPointer())
+    XCTAssertEqual(header(p), Header(
+      sequence: 3, width: 32, height: 24,
+      bytesPerRow: Int32(CVPixelBufferGetBytesPerRow(bgra)),
+      format: ImageStreamFFI.formatBGRA, ready: 1, plane1BytesPerRow: 0))
+    XCTAssertEqual(payload(p, offset: 0, count: CVPixelBufferGetBytesPerRow(bgra) * 24),
+                   TestPixelBuffers.bytes(bgra, -1))
+
+    ffi.writeFrame(pixelBuffer: nv12, cameraId: 1)
+    p = try XCTUnwrap(ffi.getBufferPointer())
+    let y = TestPixelBuffers.bytes(nv12, 0)
+    XCTAssertEqual(header(p).format, ImageStreamFFI.formatNV12)
+    XCTAssertEqual(header(p).sequence, 4)
+    XCTAssertEqual(header(p).plane1BytesPerRow,
+                   Int32(CVPixelBufferGetBytesPerRowOfPlane(nv12, 1)))
+    XCTAssertEqual(payload(p, offset: y.count, count: TestPixelBuffers.bytes(nv12, 1).count),
+                   TestPixelBuffers.bytes(nv12, 1))
+  }
+
+  func testOtherPlanarFormatsAreNotWritten() throws {
+    // Full range NV12 and three-plane 4:2:0 are not what yuv420 selects, so
+    // they must not be written with the NV12 label.
+    for format in [kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                   kCVPixelFormatType_420YpCbCr8Planar] {
+      let pb = try XCTUnwrap(TestPixelBuffers.make(width: 16, height: 16, format: format))
+      let ffi = ImageStreamFFI()
+      ffi.writeFrame(pixelBuffer: pb, cameraId: 1)
+      XCTAssertNil(ffi.getBufferPointer(), "format \(format)")
+      XCTAssertEqual(ffi.allocatedByteCount, 0, "format \(format)")
+    }
+  }
+}
+
+/// takePicture with yuv420 capture: CameraSession keeps the latest NV12 frame
+/// and PhotoHandler encodes it.
+class PhotoHandlerNV12Tests: XCTestCase {
+
+  /// (r, g, b) test colours, away from the gamut edges.
+  let colours: [(Double, Double, Double)] = [
+    (200, 60, 40), (40, 160, 70), (50, 80, 200), (128, 128, 128), (235, 235, 235),
+  ]
+
+  func decode(_ path: String) throws -> CGImage {
+    let url = URL(fileURLWithPath: path)
+    let source = try XCTUnwrap(CGImageSourceCreateWithURL(url as CFURL, nil))
+    XCTAssertEqual(CGImageSourceGetType(source) as String?, "public.jpeg")
+    return try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+  }
+
+  func assertClose(_ got: (Int, Int, Int)?, _ want: (Double, Double, Double),
+                   tolerance: Int, _ label: String) {
+    guard let got = got else { return XCTFail("no pixel, \(label)") }
+    let diffs = [abs(got.0 - Int(want.0)), abs(got.1 - Int(want.1)), abs(got.2 - Int(want.2))]
+    XCTAssertLessThanOrEqual(diffs.max()!, tolerance,
+                             "got \(got) want \(want), \(label)")
+  }
+
+  func testNV12PictureIsAJpegOfTheRightSizeAndColour() throws {
+    for (w, h) in [(64, 48), (33, 17), (640, 480), (1280, 720)] {
+      for colour in colours {
+        let label = "\(w)x\(h) colour \(colour)"
+        let pb = try XCTUnwrap(TestPixelBuffers.make(
+          width: w, height: h, format: TestPixelBuffers.nv12, ioSurface: true), label)
+        let (y, cb, cr) = TestPixelBuffers.ycbcr601(r: colour.0, g: colour.1, b: colour.2)
+        TestPixelBuffers.fillNV12(pb, y: y, cb: cb, cr: cr)
+        TestPixelBuffers.tagBT601(pb)
+
+        let path = NSTemporaryDirectory() + "camera_desktop_nv12_test_\(w)x\(h).jpg"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        XCTAssertTrue(PhotoHandler.takePicture(from: pb, outputPath: path), label)
+        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+        XCTAssertEqual(Array(data.prefix(2)), [0xFF, 0xD8], "JPEG SOI, \(label)")
+        let image = try decode(path)
+        XCTAssertEqual(image.width, w, label)
+        XCTAssertEqual(image.height, h, label)
+        assertClose(TestPixelBuffers.centrePixel(image), colour, tolerance: 30, label)
+      }
+    }
+  }
+
+  func testNV12AndBGRAPicturesOfTheSameColourMatch() throws {
+    for colour in colours {
+      let label = "colour \(colour)"
+      let nv12 = try XCTUnwrap(TestPixelBuffers.make(
+        width: 64, height: 48, format: TestPixelBuffers.nv12, ioSurface: true))
+      let (y, cb, cr) = TestPixelBuffers.ycbcr601(r: colour.0, g: colour.1, b: colour.2)
+      TestPixelBuffers.fillNV12(nv12, y: y, cb: cb, cr: cr)
+      TestPixelBuffers.tagBT601(nv12)
+      let bgra = try XCTUnwrap(TestPixelBuffers.make(
+        width: 64, height: 48, format: kCVPixelFormatType_32BGRA, ioSurface: true))
+      TestPixelBuffers.fillBGRA(bgra, r: UInt8(colour.0), g: UInt8(colour.1), b: UInt8(colour.2))
+
+      let nv12Path = NSTemporaryDirectory() + "camera_desktop_nv12_cmp.jpg"
+      let bgraPath = NSTemporaryDirectory() + "camera_desktop_bgra_cmp.jpg"
+      defer {
+        try? FileManager.default.removeItem(atPath: nv12Path)
+        try? FileManager.default.removeItem(atPath: bgraPath)
+      }
+      XCTAssertTrue(PhotoHandler.takePicture(from: nv12, outputPath: nv12Path), label)
+      XCTAssertTrue(PhotoHandler.takePicture(from: bgra, outputPath: bgraPath), label)
+      let a = try XCTUnwrap(TestPixelBuffers.centrePixel(try decode(nv12Path)), label)
+      let b = try XCTUnwrap(TestPixelBuffers.centrePixel(try decode(bgraPath)), label)
+      assertClose(a, (Double(b.0), Double(b.1), Double(b.2)), tolerance: 24,
+                  "NV12 vs BGRA, \(label)")
+    }
+  }
+}
+
+/// Video recording with yuv420 capture: RecordHandler gets NV12 sample buffers.
+class RecordHandlerNV12Tests: XCTestCase {
+
+  func record(format: OSType, width: Int, height: Int, frames: Int,
+              colour: (Double, Double, Double)) throws -> (String, Int) {
+    let handler = RecordHandler()
+    let path = try handler.startRecording(
+      width: width, height: height, targetFps: 30, targetBitrate: 0,
+      audioBitrate: 0, enableAudio: false)
+    XCTAssertTrue(handler.isRecording)
+    for i in 0..<frames {
+      let pb = try XCTUnwrap(TestPixelBuffers.make(
+        width: width, height: height, format: format, ioSurface: true))
+      if format == TestPixelBuffers.nv12 {
+        let (y, cb, cr) = TestPixelBuffers.ycbcr601(r: colour.0, g: colour.1, b: colour.2)
+        TestPixelBuffers.fillNV12(pb, y: y, cb: cb, cr: cr)
+        TestPixelBuffers.tagBT601(pb)
+      } else {
+        TestPixelBuffers.fillBGRA(pb, r: UInt8(colour.0), g: UInt8(colour.1), b: UInt8(colour.2))
+      }
+      handler.appendVideoBuffer(try XCTUnwrap(TestPixelBuffers.sampleBuffer(pb, index: i)))
+      // Camera pacing: the writer input expects real-time data.
+      Thread.sleep(forTimeInterval: 1.0 / 30.0)
+    }
+    let done = expectation(description: "finishWriting")
+    var finished: String?
+    handler.stopRecording { finished = $0; done.fulfill() }
+    wait(for: [done], timeout: 60)
+    XCTAssertFalse(handler.isRecording)
+    XCTAssertEqual(finished, path, "stopRecording reports the file")
+
+    // Count the frames that reached the file.
+    let asset = AVURLAsset(url: URL(fileURLWithPath: path))
+    let track = try XCTUnwrap(asset.tracks(withMediaType: .video).first)
+    let reader = try AVAssetReader(asset: asset)
+    let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+    reader.add(output)
+    XCTAssertTrue(reader.startReading())
+    var count = 0
+    while let sample = output.copyNextSampleBuffer() {
+      if CMSampleBufferGetNumSamples(sample) > 0 { count += 1 }
+    }
+    return (path, count)
+  }
+
+  func checkMovie(format: OSType, width: Int, height: Int) throws {
+    let colour = (200.0, 60.0, 40.0)
+    let label = "format \(format) \(width)x\(height)"
+    let (path, count) = try record(format: format, width: width, height: height,
+                                   frames: 30, colour: colour)
+    defer { try? FileManager.default.removeItem(atPath: path) }
+    print("[nv12-record] \(label): \(count) of 30 frames in the movie")
+    XCTAssertGreaterThan(count, 0, "the movie has video frames, \(label)")
+
+    let asset = AVURLAsset(url: URL(fileURLWithPath: path))
+    let track = try XCTUnwrap(asset.tracks(withMediaType: .video).first, label)
+    XCTAssertEqual(track.naturalSize, CGSize(width: width, height: height), label)
+    let description = try XCTUnwrap(track.formatDescriptions.first, label)
+    let codec = CMFormatDescriptionGetMediaSubType(description as! CMFormatDescription)
+    XCTAssertEqual(codec, kCMVideoCodecType_H264, label)
+
+    let generator = AVAssetImageGenerator(asset: asset)
+    generator.requestedTimeToleranceBefore = .positiveInfinity
+    generator.requestedTimeToleranceAfter = .positiveInfinity
+    let image = try generator.copyCGImage(at: .zero, actualTime: nil)
+    XCTAssertEqual(image.width, width, label)
+    XCTAssertEqual(image.height, height, label)
+    let px = try XCTUnwrap(TestPixelBuffers.centrePixel(image), label)
+    let diffs = [abs(px.0 - 200), abs(px.1 - 60), abs(px.2 - 40)]
+    XCTAssertLessThanOrEqual(diffs.max()!, 40, "decoded \(px), \(label)")
+  }
+
+  func testNV12Recording640x480() throws {
+    try checkMovie(format: TestPixelBuffers.nv12, width: 640, height: 480)
+  }
+
+  func testNV12Recording1280x720() throws {
+    try checkMovie(format: TestPixelBuffers.nv12, width: 1280, height: 720)
+  }
+
+  func testBGRARecording640x480() throws {
+    try checkMovie(format: kCVPixelFormatType_32BGRA, width: 640, height: 480)
+  }
+}
+
+/// The MethodChannel fallback (no FFI callback registered).
+class MethodChannelFallbackNV12Tests: XCTestCase {
+
+  final class RecordingMessenger: NSObject, FlutterBinaryMessenger {
+    var onSend: ((String, Data?) -> Void)?
+    func send(onChannel channel: String, message: Data?) { onSend?(channel, message) }
+    func send(onChannel channel: String, message: Data?, binaryReply callback: FlutterBinaryReply?) {
+      onSend?(channel, message)
+    }
+    func setMessageHandlerOnChannel(_ channel: String,
+                                    binaryMessageHandler handler: FlutterBinaryMessageHandler?)
+      -> FlutterBinaryMessengerConnection { 0 }
+    func cleanUpConnection(_ connection: FlutterBinaryMessengerConnection) {}
+  }
+
+  final class NullTextureRegistry: NSObject, FlutterTextureRegistry {
+    func register(_ texture: FlutterTexture) -> Int64 { 1 }
+    func textureFrameAvailable(_ textureId: Int64) {}
+    func unregisterTexture(_ textureId: Int64) {}
+  }
+
+  let messenger = RecordingMessenger()
+  let registry = NullTextureRegistry()
+
+  /// Sends `pb` through CameraSession's fallback and returns the decoded call.
+  func sendThroughFallback(_ pb: CVPixelBuffer) throws -> FlutterMethodCall {
+    let channel = FlutterMethodChannel(name: "plugins.flutter.io/camera_desktop",
+                                       binaryMessenger: messenger)
+    let session = CameraSession(
+      cameraId: 9,
+      config: .init(deviceId: "test", resolutionPreset: 0, enableAudio: false,
+                    targetFps: 30, targetBitrate: 0, audioBitrate: 0),
+      textureRegistry: registry, methodChannel: channel)
+    let sent = expectation(description: "imageStreamFrame sent")
+    var message: Data?
+    messenger.onSend = { name, data in
+      XCTAssertEqual(name, "plugins.flutter.io/camera_desktop")
+      message = data
+      sent.fulfill()
+    }
+    // CameraSession holds the channel weakly and posts with [weak self], so
+    // keep both alive until the main-queue send has run.
+    withExtendedLifetime((session, channel)) {
+      session.sendFrameOverMethodChannel(
+        pb, width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb))
+      wait(for: [sent], timeout: 10)
+    }
+    return FlutterStandardMethodCodec.sharedInstance().decodeMethodCall(try XCTUnwrap(message))
+  }
+
+  func testNV12FrameSendsFormatCodeAndTwoPlanes() throws {
+    for (w, h, alignment) in [(5, 4, 0), (33, 17, 64), (640, 480, 0)] {
+      let label = "\(w)x\(h) align \(alignment)"
+      let pb = try XCTUnwrap(TestPixelBuffers.make(
+        width: w, height: h, format: TestPixelBuffers.nv12, alignment: alignment), label)
+      TestPixelBuffers.fillPattern(pb)
+      let call = try sendThroughFallback(pb)
+      XCTAssertEqual(call.method, "imageStreamFrame", label)
+      let args = try XCTUnwrap(call.arguments as? [String: Any], label)
+      XCTAssertEqual(args["cameraId"] as? Int, 9, label)
+      XCTAssertEqual(args["width"] as? Int, w, label)
+      XCTAssertEqual(args["height"] as? Int, h, label)
+      XCTAssertEqual(args["formatCode"] as? Int, 875704438, label)
+      XCTAssertNil(args["bytes"], label)
+      let planes = try XCTUnwrap(args["planes"] as? [[String: Any]], label)
+      XCTAssertEqual(planes.count, 2, label)
+      let planeSizes = [(w, h), ((w + 1) / 2, (h + 1) / 2)]
+      for i in 0..<2 {
+        let (pw, ph) = planeSizes[i]
+        let plane = planes[i]
+        XCTAssertEqual(plane["width"] as? Int, pw, "plane \(i), \(label)")
+        XCTAssertEqual(plane["height"] as? Int, ph, "plane \(i), \(label)")
+        XCTAssertEqual(plane["bytesPerRow"] as? Int,
+                       CVPixelBufferGetBytesPerRowOfPlane(pb, i), "plane \(i), \(label)")
+        let bytes = try XCTUnwrap(plane["bytes"] as? FlutterStandardTypedData, label)
+        XCTAssertEqual(Array(bytes.data), TestPixelBuffers.bytes(pb, i),
+                       "plane \(i) byte for byte, \(label)")
+      }
+    }
+  }
+
+  func testBGRAFrameSendsOnePackedPlane() throws {
+    let pb = try XCTUnwrap(TestPixelBuffers.make(
+      width: 5, height: 4, format: kCVPixelFormatType_32BGRA, alignment: 64))
+    TestPixelBuffers.fillPattern(pb)
+    let call = try sendThroughFallback(pb)
+    let args = try XCTUnwrap(call.arguments as? [String: Any])
+    XCTAssertEqual(args["width"] as? Int, 5)
+    XCTAssertEqual(args["height"] as? Int, 4)
+    XCTAssertNil(args["planes"])
+    XCTAssertNil(args["formatCode"])
+    XCTAssertEqual(args["bytesPerRow"] as? Int, CVPixelBufferGetBytesPerRow(pb))
+    let bytes = try XCTUnwrap(args["bytes"] as? FlutterStandardTypedData)
+    XCTAssertEqual(Array(bytes.data), TestPixelBuffers.bytes(pb, -1))
+  }
+}
+
+/// The preview: CameraTexture hands NV12 buffers to Flutter's macOS engine,
+/// whose FlutterExternalTexture accepts 420v and maps plane 0 as R8Unorm and
+/// plane 1 as RG8Unorm through a CVMetalTextureCache
+/// (engine/src/flutter/shell/platform/darwin/macos/framework/Source/
+/// FlutterExternalTexture.mm). This repeats those calls.
+class CameraTextureNV12Tests: XCTestCase {
+
+  func testCopyPixelBufferReturnsTheNV12FrameUnchanged() throws {
+    let texture = CameraTexture()
+    XCTAssertNil(texture.copyPixelBuffer())
+    let pb = try XCTUnwrap(TestPixelBuffers.make(
+      width: 64, height: 48, format: TestPixelBuffers.nv12, ioSurface: true))
+    texture.update(buffer: pb)
+    let copied = try XCTUnwrap(texture.copyPixelBuffer()).takeRetainedValue()
+    XCTAssertTrue(copied === pb)
+    XCTAssertEqual(CVPixelBufferGetPixelFormatType(copied), TestPixelBuffers.nv12)
+  }
+
+  func testNV12FramesMapToMetalTexturesLikeFlutterExternalTexture() throws {
+    guard let device = MTLCreateSystemDefaultDevice() else {
+      throw XCTSkip("No Metal device on this machine")
+    }
+    var cacheOut: CVMetalTextureCache?
+    XCTAssertEqual(CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cacheOut),
+                   kCVReturnSuccess)
+    let cache = try XCTUnwrap(cacheOut)
+    let queue = try XCTUnwrap(device.makeCommandQueue())
+
+    for (w, h) in [(64, 48), (33, 17), (640, 480), (1920, 1080)] {
+      let label = "\(w)x\(h)"
+      let pb = try XCTUnwrap(TestPixelBuffers.make(
+        width: w, height: h, format: TestPixelBuffers.nv12, ioSurface: true), label)
+      TestPixelBuffers.fillNV12(pb, y: 81, cb: 90, cr: 240)
+      let texture = CameraTexture()
+      texture.update(buffer: pb)
+      let frame = try XCTUnwrap(texture.copyPixelBuffer(), label).takeRetainedValue()
+
+      for (plane, format, value) in [(0, MTLPixelFormat.r8Unorm, [UInt8(81)]),
+                                     (1, MTLPixelFormat.rg8Unorm, [UInt8(90), UInt8(240)])] {
+        let pw = CVPixelBufferGetWidthOfPlane(frame, plane)
+        let ph = CVPixelBufferGetHeightOfPlane(frame, plane)
+        var cvTexture: CVMetalTexture?
+        XCTAssertEqual(CVMetalTextureCacheCreateTextureFromImage(
+          kCFAllocatorDefault, cache, frame, nil, format, pw, ph, plane, &cvTexture),
+          kCVReturnSuccess, "plane \(plane), \(label)")
+        let mtl = try XCTUnwrap(CVMetalTextureGetTexture(try XCTUnwrap(cvTexture)),
+                                "plane \(plane), \(label)")
+        XCTAssertEqual(mtl.width, plane == 0 ? w : (w + 1) / 2, label)
+        XCTAssertEqual(mtl.height, plane == 0 ? h : (h + 1) / 2, label)
+        XCTAssertEqual(mtl.pixelFormat, format, label)
+        // Read the texture back on the GPU, the way the engine samples it.
+        let texels = try gpuReadback(mtl, device: device, queue: queue,
+                                     bytesPerTexel: value.count)
+        var bad = 0
+        for t in stride(from: 0, to: texels.count, by: value.count)
+          where Array(texels[t..<t + value.count]) != value { bad += 1 }
+        XCTAssertEqual(bad, 0, "plane \(plane) texels not \(value) (first \(Array(texels.prefix(4)))), "
+                       + "\(label), \(device.name)")
+      }
+    }
+  }
+
+  /// Every texel of `texture`, copied out with a blit (row padding dropped).
+  func gpuReadback(_ texture: MTLTexture, device: MTLDevice, queue: MTLCommandQueue,
+                   bytesPerTexel: Int) throws -> [UInt8] {
+    let rowBytes = (texture.width * bytesPerTexel + 255) / 256 * 256
+    let buffer = try XCTUnwrap(device.makeBuffer(length: rowBytes * texture.height,
+                                                 options: .storageModeShared))
+    let commands = try XCTUnwrap(queue.makeCommandBuffer())
+    let blit = try XCTUnwrap(commands.makeBlitCommandEncoder())
+    blit.copy(from: texture, sourceSlice: 0, sourceLevel: 0,
+              sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+              sourceSize: MTLSize(width: texture.width, height: texture.height, depth: 1),
+              to: buffer, destinationOffset: 0, destinationBytesPerRow: rowBytes,
+              destinationBytesPerImage: rowBytes * texture.height)
+    blit.endEncoding()
+    commands.commit()
+    commands.waitUntilCompleted()
+    XCTAssertNil(commands.error)
+    let raw = buffer.contents().assumingMemoryBound(to: UInt8.self)
+    var out: [UInt8] = []
+    out.reserveCapacity(texture.width * texture.height * bytesPerTexel)
+    for row in 0..<texture.height {
+      out.append(contentsOf: UnsafeBufferPointer(start: raw + row * rowBytes,
+                                                 count: texture.width * bytesPerTexel))
+    }
+    return out
   }
 }

@@ -600,8 +600,9 @@ extension CameraSession: AVCaptureVideoDataOutputSampleBufferDelegate,
     /// Image stream fallback when the FFI fast path is unavailable: copies the
     /// frame into a MethodChannel message. Packed (BGRA) frames send one
     /// `bytes`/`bytesPerRow` pair; planar (NV12) frames send `formatCode` and a
-    /// `planes` list, like `camera_avfoundation`.
-    private func sendFrameOverMethodChannel(_ pixelBuffer: CVPixelBuffer, width: Int, height: Int) {
+    /// `planes` list, like `camera_avfoundation`. Internal (not private) so
+    /// the example's RunnerTests can check the message.
+    func sendFrameOverMethodChannel(_ pixelBuffer: CVPixelBuffer, width: Int, height: Int) {
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
         var arguments: [String: Any] = [
