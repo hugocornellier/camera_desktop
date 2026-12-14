@@ -1,3 +1,8 @@
+## Unreleased
+
+* macOS: `MediaSettings.fps` now sets the camera's frame rate, as `camera` does on iOS. It was previously only the recording encoder's rate, so the camera kept its default (usually 30 fps). A rate the camera's format doesn't support falls back to the highest supported rate below it. Resolution presets select the same formats and sizes as before.
+* **Behaviour change on macOS:** apps that pass `fps` (for recording) now also run the camera at that rate, or the nearest supported rate below it. To keep the camera's default rate, don't pass `fps`. Apps that don't pass `fps` are not affected.
+
 ## 2.1.0
 
 * Support `ImageFormatGroup.yuv420` image streams on macOS, as `camera` on iOS (`camera_avfoundation`) does (#12, thanks @travishaagen). With `yuv420` the camera captures bi-planar 4:2:0 video range (NV12), and stream frames have the iOS layout: `format.raw` is `875704438`, `planes[0]` is the full-resolution luma (Y) plane and `planes[1]` the interleaved CbCr plane at half resolution. Frames are 1.5 instead of 4 bytes per pixel, and apps that only need grayscale can use the Y plane directly. Both the FFI fast path and the MethodChannel fallback deliver it, and the preview, photos and recording work unchanged. Linux and Windows still stream BGRA whatever the request, and the default stays BGRA everywhere.
