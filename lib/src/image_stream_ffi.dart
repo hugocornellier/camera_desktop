@@ -67,16 +67,18 @@ typedef _GetBufferNative = Pointer<Void> Function(Int64 streamHandle);
 typedef _GetBufferDart = Pointer<Void> Function(int streamHandle);
 
 /// Native function signature for registering a frame-ready callback.
-typedef _RegisterCallbackNative = Void Function(
-  Int64 streamHandle,
-  Pointer<NativeFunction<Void Function(Int32)>> callback,
-);
+typedef _RegisterCallbackNative =
+    Void Function(
+      Int64 streamHandle,
+      Pointer<NativeFunction<Void Function(Int32)>> callback,
+    );
 
 /// Dart-side function type for [_RegisterCallbackNative].
-typedef _RegisterCallbackDart = void Function(
-  int streamHandle,
-  Pointer<NativeFunction<Void Function(Int32)>> callback,
-);
+typedef _RegisterCallbackDart =
+    void Function(
+      int streamHandle,
+      Pointer<NativeFunction<Void Function(Int32)>> callback,
+    );
 
 /// Native function signature for unregistering a frame-ready callback.
 typedef _UnregisterCallbackNative = Void Function(Int64 streamHandle);
