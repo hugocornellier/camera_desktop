@@ -16,6 +16,7 @@ jobs:
           channel: stable
       - run: flutter pub get
       - run: flutter analyze
+      - run: dart format --output=none --set-exit-if-changed .
 
   test-dart:
     runs-on: ubuntu-latest
