@@ -746,3 +746,52 @@ class CameraTextureNV12Tests: XCTestCase {
     return out
   }
 }
+
+/// MediaSettings.fps: the rate set for a request, given the active format's
+/// supported ranges (CameraSession.supportedFrameRate).
+class FrameRateSelectionTests: XCTestCase {
+  /// A USB camera's single rates: 60, 30, 25, 23, 20, 15 and 10 fps.
+  let singleRates: [(min: Double, max: Double)] =
+    [60, 30, 25, 23, 20, 15, 10].map { ($0, $0) }
+
+  /// A built-in camera's continuous range.
+  let range15to30: [(min: Double, max: Double)] = [(15, 30)]
+
+  func rate(_ requested: Double, _ ranges: [(min: Double, max: Double)]) -> Double? {
+    CameraSession.supportedFrameRate(requested, in: ranges)?.rate
+  }
+
+  func testSupportedRatesAreUsedAsRequested() {
+    XCTAssertEqual(rate(60, singleRates), 60)
+    XCTAssertEqual(rate(25, singleRates), 25)
+    XCTAssertEqual(rate(15, range15to30), 15)
+    XCTAssertEqual(rate(24, range15to30), 24)
+    XCTAssertEqual(rate(30, range15to30), 30)
+  }
+
+  func testUnsupportedRatesFallBackToTheHighestRateBelow() {
+    XCTAssertEqual(rate(50, singleRates), 30)
+    XCTAssertEqual(rate(120, singleRates), 60)
+    XCTAssertEqual(rate(60, range15to30), 30)
+  }
+
+  func testRatesBelowEveryRangeUseTheLowest() {
+    XCTAssertEqual(rate(5, singleRates), 10)
+    XCTAssertEqual(rate(1, range15to30), 15)
+  }
+
+  func testRatesWithinRoundingOfARangeEndUseThatEnd() {
+    // 29.97 fps formats, and USB cameras reporting 60.00024
+    XCTAssertEqual(rate(30, [(1, 29.97)]), 29.97)
+    XCTAssertEqual(rate(60, [(60.00024, 60.00024)]), 60.00024)
+  }
+
+  func testTheRangeIndexIsReturned() {
+    XCTAssertEqual(CameraSession.supportedFrameRate(23, in: singleRates)?.range, 3)
+    XCTAssertEqual(CameraSession.supportedFrameRate(50, in: singleRates)?.range, 1)
+  }
+
+  func testNoRangesGiveNoRate() {
+    XCTAssertNil(CameraSession.supportedFrameRate(30, in: []))
+  }
+}

@@ -131,6 +131,10 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
         }
 
         let enableAudio = args["enableAudio"] as? Bool ?? false
+        // The camera's frame rate, if the app asked for one (unclamped: the
+        // session falls back to a rate the camera supports).
+        // targetFps below is the recording encoder's rate.
+        let requestedFps = (args["fps"] as? NSNumber).map(\.doubleValue).flatMap { $0 > 0 ? $0 : nil }
         var targetFps = 30
         if let fps = args["fps"] as? Int {
             targetFps = fps
@@ -183,7 +187,8 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
             enableAudio: enableAudio,
             targetFps: targetFps,
             targetBitrate: targetBitrate,
-            audioBitrate: targetAudioBitrate
+            audioBitrate: targetAudioBitrate,
+            requestedFps: requestedFps
         )
 
         let session = CameraSession(

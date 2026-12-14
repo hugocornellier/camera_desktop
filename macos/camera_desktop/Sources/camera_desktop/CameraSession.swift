@@ -69,6 +69,9 @@ class CameraSession: NSObject {
         let targetFps: Int
         let targetBitrate: Int
         let audioBitrate: Int
+        /// The frame rate the app asked for (`MediaSettings.fps`), or nil to
+        /// keep the camera's own. See `applyFrameRate`.
+        var requestedFps: Double? = nil
     }
 
     init(cameraId: Int, config: CameraConfig,
@@ -251,6 +254,15 @@ class CameraSession: NSObject {
                 kCVPixelBufferWidthKey as String: Int(target.width),
                 kCVPixelBufferHeightKey as String: Int(target.height),
             ]
+        }
+
+        // Run the camera at the frame rate the app asked for, within the
+        // chosen format. Like the format, it must be set with the lock held
+        // until the session starts.
+        if let fps = config.requestedFps,
+           heldForFormat || (try? device.lockForConfiguration()) != nil {
+            heldForFormat = true
+            CameraSession.applyFrameRate(fps, to: device)
         }
 
         // Mirror at the capture source so all consumers get mirrored frames.
@@ -636,5 +648,71 @@ extension CameraSession: AVCaptureVideoDataOutputSampleBufferDelegate,
         DispatchQueue.main.async { [weak self] in
             self?.methodChannel?.invokeMethod("imageStreamFrame", arguments: arguments)
         }
+    }
+}
+
+// MARK: - Frame rate
+
+extension CameraSession {
+    /// The supported frame rate to use for a [requested] one, and the index
+    /// of its range in [ranges]: the requested rate when a range contains it,
+    /// else the highest supported rate below it, else (when it is below every
+    /// range) the lowest supported rate. Nil when there are no ranges.
+    ///
+    /// Rates within 0.01 of a range count as inside it (29.97 and the like).
+    static func supportedFrameRate(
+        _ requested: Double,
+        in ranges: [(min: Double, max: Double)]
+    ) -> (rate: Double, range: Int)? {
+        if let i = ranges.firstIndex(where: {
+            requested >= $0.min - 0.01 && requested <= $0.max + 0.01
+        }) {
+            return (min(max(requested, ranges[i].min), ranges[i].max), i)
+        }
+        let below = ranges.indices.filter { ranges[$0].max < requested }
+        if let i = below.max(by: { ranges[$0].max < ranges[$1].max }) {
+            return (ranges[i].max, i)
+        }
+        if let i = ranges.indices.min(by: { ranges[$0].min < ranges[$1].min }) {
+            return (ranges[i].min, i)
+        }
+        return nil
+    }
+
+    /// Sets [device]'s frame rate (its configuration lock held) to the
+    /// supported rate for [requested] in its active format (see
+    /// `supportedFrameRate`).
+    ///
+    /// The rate is the most the camera delivers: within a range such as
+    /// 15-30 fps the camera may still slow down in dim light, to expose
+    /// longer. A single-rate range (common on USB cameras) is fixed.
+    static func applyFrameRate(_ requested: Double, to device: AVCaptureDevice) {
+        let format = device.activeFormat
+        // Some cameras (an iPhone as Continuity Camera) keep the rate they last
+        // ran at, ignoring new durations, while their format stays the same.
+        // Switching to another format and back makes them take the new rate.
+        if let other = device.formats.first(where: { $0 != format }) {
+            device.activeFormat = other
+            device.activeFormat = format
+        }
+
+        let ranges = format.videoSupportedFrameRateRanges
+        guard let (rate, i) = supportedFrameRate(
+            requested, in: ranges.map { ($0.minFrameRate, $0.maxFrameRate) })
+        else { return }
+        let range = ranges[i]
+        // At a range's ends, use its own durations: some USB cameras report
+        // 60 fps as 1000000/60000240 s and throw (an Objective-C exception,
+        // which crashes the app) on a plain 1/60.
+        let duration: CMTime
+        if abs(range.maxFrameRate - rate) < 0.01 {
+            duration = range.minFrameDuration
+        } else if abs(range.minFrameRate - rate) < 0.01 {
+            duration = range.maxFrameDuration
+        } else {
+            duration = CMTime(value: 1000, timescale: CMTimeScale((rate * 1000).rounded()))
+        }
+        device.activeVideoMinFrameDuration = duration
+        device.activeVideoMaxFrameDuration = range.maxFrameDuration
     }
 }
