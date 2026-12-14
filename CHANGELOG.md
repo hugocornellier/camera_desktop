@@ -1,6 +1,8 @@
-## Unreleased
+## 2.1.0
 
-* Support `ImageFormatGroup.yuv420` image streams on macOS, as `camera` on iOS (`camera_avfoundation`) does. The requested `imageFormatGroup` was previously ignored and frames were always BGRA. With `yuv420` the camera captures bi-planar 4:2:0 video range (NV12), and stream frames have the iOS layout: `format.raw` is `875704438`, `planes[0]` is the full-resolution luma (Y) plane and `planes[1]` the interleaved CbCr plane at half resolution. Frames are 1.5 instead of 4 bytes per pixel, and apps that only need grayscale can use the Y plane directly. Both the FFI fast path and the MethodChannel fallback deliver it, and the preview, photos and recording work unchanged. Linux and Windows still stream BGRA whatever the request, and the default stays BGRA everywhere.
+* Support `ImageFormatGroup.yuv420` image streams on macOS, as `camera` on iOS (`camera_avfoundation`) does (#12, thanks @travishaagen). With `yuv420` the camera captures bi-planar 4:2:0 video range (NV12), and stream frames have the iOS layout: `format.raw` is `875704438`, `planes[0]` is the full-resolution luma (Y) plane and `planes[1]` the interleaved CbCr plane at half resolution. Frames are 1.5 instead of 4 bytes per pixel, and apps that only need grayscale can use the Y plane directly. Both the FFI fast path and the MethodChannel fallback deliver it, and the preview, photos and recording work unchanged. Linux and Windows still stream BGRA whatever the request, and the default stays BGRA everywhere.
+* **Behaviour change on macOS:** apps that pass `imageFormatGroup: ImageFormatGroup.yuv420` used to get BGRA frames, because the request was ignored. They now get 2-plane NV12 frames. Check `image.format.group` before decoding a frame, or drop the `yuv420` request to keep BGRA. Apps that pass no `imageFormatGroup`, or any other group, are not affected.
+* Add Dart tests for the NV12 FFI read path and MethodChannel fallback, and macOS XCTests for NV12 streaming, photos, recording and the preview texture.
 
 ## 2.0.0
 

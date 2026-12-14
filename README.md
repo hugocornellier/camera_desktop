@@ -30,7 +30,7 @@ Add `camera_desktop` alongside `camera` in your `pubspec.yaml`:
 ```yaml
 dependencies:
   camera: ^0.11.0
-  camera_desktop: ^2.0.0
+  camera_desktop: ^2.1.0
 ```
 
 That's it. All three desktop platforms are covered, no additional packages needed.
@@ -198,10 +198,11 @@ final decoded = img.Image.fromBytes(
 
 ### YUV 4:2:0 on macOS
 
-On macOS, `ImageFormatGroup.yuv420` works as it does with `camera` on iOS
-(`camera_avfoundation`): the camera captures bi-planar 4:2:0 video range
+Since 2.1.0, `ImageFormatGroup.yuv420` on macOS works as it does with `camera`
+on iOS (`camera_avfoundation`): the camera captures bi-planar 4:2:0 video range
 (NV12, `kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange`), and stream frames
-have the same layout as on iOS.
+have the same layout as on iOS. Earlier versions ignored the request and
+streamed BGRA.
 
 ```dart
 final controller = CameraController(
