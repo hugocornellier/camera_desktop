@@ -76,11 +76,11 @@ final controller = CameraController(
 These settings are applied during `initialize()`. To change them you must
 `dispose()` the controller and create a new one, see [Limitations](#limitations).
 
-#### Frame rate on macOS
+#### Frame rate
 
-On macOS, `fps` also sets the camera's frame rate within the format the
-resolution preset selects (as `camera` does on iOS), besides the recording
-encoder's rate:
+On macOS and Windows, `fps` also sets the camera's frame rate within the
+format the resolution preset selects (as `camera` does on iOS), besides the
+recording encoder's rate. The preset selects the same size as without `fps`:
 
 - A rate the format doesn't support falls back to the highest supported rate
   below it, or to the lowest when it is below them all. For example, 60 on a
@@ -90,6 +90,13 @@ encoder's rate:
   offer single rates (60, 30, 25, ...), which are held.
 - With auto exposure, many USB cameras also lengthen exposures in dim light
   whatever rate is set, and deliver fewer frames; more light restores the rate.
+- On Windows the rate is one of the camera's media types at that size, so
+  29.97 fps cameras give 29.97 for 30. Without `fps`, Windows keeps the
+  highest rate at that size, as before.
+
+On Linux, the camera runs at a rate it supports and frames are dropped to
+match `fps` (30 when not passed, 5 to 60). Above the camera's rate the image
+stream gets no extra frames: asking 60 of a 30 fps camera still streams 30.
 
 ## Platform-Specific Setup
 
