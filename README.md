@@ -76,6 +76,25 @@ final controller = CameraController(
 These settings are applied during `initialize()`. To change them you must
 `dispose()` the controller and create a new one, see [Limitations](#limitations).
 
+#### Resolution presets
+
+The capture size each `ResolutionPreset` selects today:
+
+| Preset | `camera` docs | Linux | macOS | Windows |
+|--------|---------------|-------|-------|---------|
+| `low` | 240p | up to 240p | 320x240 | up to 240p |
+| `medium` | 480p | up to 480p | 640x480 | up to 480p |
+| `high` | 720p | up to 720p | 1280x720 | up to 720p |
+| `veryHigh` | 1080p | up to 1080p | 1280x720 | up to 720p |
+| `ultraHigh` | 2160p | up to 2160p | 1920x1080 | up to 1080p |
+| `max` | highest available | highest available | 1920x1080 | highest available |
+
+On Linux and Windows the preset is a height limit: the camera's largest format
+within it is used. On macOS frames are scaled to the size shown, from the
+smallest camera format that covers it. macOS (`veryHigh`, `ultraHigh`, `max`)
+and Windows (`veryHigh`, `ultraHigh`) differ from the `camera` docs; matching
+them is planned for the next major version (#17).
+
 #### Frame rate
 
 On macOS and Windows, `fps` also sets the camera's frame rate within the
