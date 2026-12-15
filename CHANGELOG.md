@@ -2,6 +2,10 @@
 
 * macOS: `MediaSettings.fps` now sets the camera's frame rate, as `camera` does on iOS. It was previously only the recording encoder's rate, so the camera kept its default (usually 30 fps). A rate the camera's format doesn't support falls back to the highest supported rate below it. Resolution presets select the same formats and sizes as before.
 * **Behaviour change on macOS:** apps that pass `fps` (for recording) now also run the camera at that rate, or the nearest supported rate below it. To keep the camera's default rate, don't pass `fps`. Apps that don't pass `fps` are not affected.
+* Windows: `MediaSettings.fps` now sets the camera's frame rate too, with the same fallback as macOS. It was previously only the recording encoder's rate (and a minimum for the recording media type), so the preview and image stream ran at the highest rate the camera offers at the preset's size. Resolution presets select the same sizes as before, and the recording media type follows the same rule when `fps` is passed.
+* **Behaviour change on Windows:** apps that pass `fps` (for recording) now also run the camera at that rate, or the nearest supported rate below it, instead of the camera's highest rate. To keep the highest rate, don't pass `fps`. Apps that don't pass `fps` are not affected.
+* Linux is unchanged: it already drops frames to match `fps`, and above the camera's rate the image stream gets the camera's rate. The README now says so.
+* CI measures the delivered frame rate on Linux (a v4l2loopback camera) and Windows (the test-only fake camera, which now offers 15, 30 and 60 fps), and unit tests the Windows rate choice.
 
 ## 2.1.0
 
