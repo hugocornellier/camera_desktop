@@ -282,15 +282,22 @@ void CameraDesktopPlugin::HandleCreate(
   }
   bool enable_audio = enable_audio_ptr ? *enable_audio_ptr : false;
 
+  // target_fps is the recording encoder's rate (30 when fps is not passed).
+  // requested_fps is the camera's rate, only when the app passed one
+  // (unclamped: the camera falls back to a rate it supports).
   int target_fps = 30;
+  double requested_fps = 0.0;
   auto fps_it = args.find(flutter::EncodableValue("fps"));
   if (fps_it != args.end()) {
     if (const int* fps_int = std::get_if<int>(&fps_it->second)) {
       target_fps = *fps_int;
+      requested_fps = static_cast<double>(*fps_int);
     } else if (const double* fps_double = std::get_if<double>(&fps_it->second)) {
       target_fps = static_cast<int>(*fps_double);
+      requested_fps = *fps_double;
     }
   }
+  if (requested_fps < 0.0) requested_fps = 0.0;
   if (target_fps < 5) target_fps = 5;
   if (target_fps > 60) target_fps = 60;
 
@@ -328,6 +335,7 @@ void CameraDesktopPlugin::HandleCreate(
            " preset=" + std::to_string(resolution_preset) +
            " audio=" + std::string(enable_audio ? "yes" : "no") +
            " fps=" + std::to_string(target_fps) +
+           " requested_fps=" + std::to_string(requested_fps) +
            " bitrate=" + std::to_string(target_bitrate));
 
   std::wstring symbolic_link = DeviceEnumerator::FindSymbolicLink(*camera_name);
@@ -343,6 +351,7 @@ void CameraDesktopPlugin::HandleCreate(
   config.resolution_preset = resolution_preset;
   config.enable_audio = enable_audio;
   config.target_fps = target_fps;
+  config.requested_fps = requested_fps;
   config.target_bitrate = target_bitrate;
   config.audio_bitrate = audio_bitrate;
 

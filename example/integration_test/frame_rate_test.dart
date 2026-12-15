@@ -6,18 +6,36 @@ import 'package:camera_platform_interface/camera_platform_interface.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 
-/// macOS: `MediaSettings.fps` sets the camera's frame rate, falling back to a
-/// supported one. Runs on every connected camera, or only those whose names
-/// contain one of `--dart-define=CAMERA_DESKTOP_TEST_CAMERAS=<name>,<name>`.
+/// `MediaSettings.fps` sets the camera's frame rate, falling back to a
+/// supported one.
 ///
+/// macOS: runs on every connected camera, or only those whose names contain
+/// one of `--dart-define=CAMERA_DESKTOP_TEST_CAMERAS=<name>,<name>`.
 /// Delivered rates need good light: with auto exposure, some cameras slow
 /// down in dim light whatever rate is set.
+///
+/// Linux and Windows: runs only on CI's virtual cameras, whose rates are
+/// known, selected with `--dart-define=FRAME_RATE_TEST_CAMERA=<kind>`:
+///
+/// * `windows-fake`: the test-only fake camera (windows/fake_camera_source.h),
+///   which offers 15, 30 and 60 fps and delivers the selected rate.
+/// * `linux-loopback`: a v4l2loopback camera fed at 30 fps. The plugin's
+///   GStreamer pipeline resamples (videorate) to the requested rate. Below
+///   the camera's rate frames are dropped, so the request is delivered;
+///   above it, the stream still delivers the camera's 30 fps.
+const String _ciCamera = String.fromEnvironment('FRAME_RATE_TEST_CAMERA');
+
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
 
   final plugin = CameraPlatform.instance as CameraDesktopPlugin;
 
   Future<List<CameraDescription>> cameras() async {
+    if (_ciCamera.isNotEmpty) {
+      final all = await plugin.availableCameras();
+      if (all.isEmpty) fail('FRAME_RATE_TEST_CAMERA set but no camera found');
+      return [all.first];
+    }
     if (!Platform.isMacOS) return const [];
     const only = String.fromEnvironment('CAMERA_DESKTOP_TEST_CAMERAS');
     final names = only
@@ -60,47 +78,91 @@ void main() {
     return counted / (watch.elapsedMicroseconds / 1e6);
   }
 
+  /// Creates a camera with [fps] (null: not passed), streams it and returns
+  /// the delivered rate.
+  Future<double> deliveredRate(
+    CameraDescription camera,
+    int? fps,
+    ResolutionPreset preset,
+  ) async {
+    final cameraId = await plugin.createCameraWithSettings(
+      camera,
+      MediaSettings(resolutionPreset: preset, fps: fps),
+    );
+    try {
+      await plugin.initializeCamera(
+        cameraId,
+        imageFormatGroup: Platform.isMacOS
+            ? ImageFormatGroup.yuv420
+            : ImageFormatGroup.bgra8888,
+      );
+      final delivered = await measure(cameraId);
+      // ignore: avoid_print
+      print(
+        '[frame-rate] ${camera.name}: asked ${fps ?? 'none'}, '
+        'delivered ${delivered.toStringAsFixed(1)} fps',
+      );
+      return delivered;
+    } finally {
+      await plugin.dispose(cameraId);
+    }
+  }
+
   testWidgets('MediaSettings.fps sets the camera\'s frame rate', (
     tester,
   ) async {
     final all = await cameras();
     if (all.isEmpty) {
-      markTestSkipped('No camera (or not macOS).');
+      markTestSkipped(
+        'No camera (macOS), or no FRAME_RATE_TEST_CAMERA (Linux, Windows).',
+      );
       return;
     }
+
+    if (_ciCamera.isNotEmpty) {
+      // The rate each request must give on CI's virtual camera (null: fps
+      // not passed). Small sizes keep the runners' CPU out of the way.
+      final Map<int?, double> expected = switch (_ciCamera) {
+        // Offers 15, 30, 60. Not passed: the highest rate, as before.
+        'windows-fake' => {null: 60, 15: 15, 30: 30, 60: 60, 50: 30, 10: 15},
+        // Fed at 30: up to 30 as asked (default 30), above it 30.
+        'linux-loopback' => {null: 30, 15: 15, 30: 30, 60: 30, 50: 30, 10: 10},
+        _ => throw ArgumentError('Unknown FRAME_RATE_TEST_CAMERA $_ciCamera'),
+      };
+      final failures = <String>[];
+      for (final MapEntry(key: fps, value: want) in expected.entries) {
+        final got = await deliveredRate(all.first, fps, ResolutionPreset.low);
+        if ((got - want).abs() > want * _ciTolerance) {
+          failures.add(
+            'asked ${fps ?? 'none'}: expected $want '
+            '(+-${(_ciTolerance * 100).round()}%), got ${got.toStringAsFixed(1)}',
+          );
+        }
+      }
+      expect(failures, isEmpty);
+      return;
+    }
+
     for (final camera in all) {
       for (final requested in [15, 30, 50, 60]) {
-        final cameraId = await plugin.createCameraWithSettings(
+        final fps = await deliveredRate(
           camera,
-          MediaSettings(
-            resolutionPreset: ResolutionPreset.high,
-            fps: requested,
-          ),
+          requested,
+          ResolutionPreset.high,
         );
-        try {
-          await plugin.initializeCamera(
-            cameraId,
-            imageFormatGroup: ImageFormatGroup.yuv420,
-          );
-          final fps = await measure(cameraId);
-          // ignore: avoid_print
-          print(
-            '[frame-rate] ${camera.name}: asked $requested, '
-            'delivered ${fps.toStringAsFixed(1)} fps',
-          );
-          if (requested <= 30) {
-            // Every camera tested supports 15 and 30 (their usual default is
-            // 30, so 15 shows the rate is applied).
-            expect(fps, closeTo(requested, requested * 0.15));
-          } else {
-            // The requested rate, or a fallback below it (at least 30).
-            expect(fps, lessThan(requested * 1.15));
-            expect(fps, greaterThan(30 * 0.85));
-          }
-        } finally {
-          await plugin.dispose(cameraId);
+        if (requested <= 30) {
+          // Every camera tested supports 15 and 30 (their usual default is
+          // 30, so 15 shows the rate is applied).
+          expect(fps, closeTo(requested, requested * 0.15));
+        } else {
+          // The requested rate, or a fallback below it (at least 30).
+          expect(fps, lessThan(requested * 1.15));
+          expect(fps, greaterThan(30 * 0.85));
         }
       }
     }
   }, timeout: const Timeout(Duration(minutes: 5)));
 }
+
+/// Relative tolerance of the delivered rate on CI's virtual cameras.
+const double _ciTolerance = 0.15;

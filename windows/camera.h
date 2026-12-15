@@ -38,7 +38,9 @@ struct CameraConfig {
   std::wstring symbolic_link;
   int  resolution_preset = 4;  // 0=low … 4=max
   bool enable_audio      = false;
-  int  target_fps        = 30;
+  int  target_fps        = 30;   // Recording encoder rate (5 to 60).
+  // MediaSettings.fps, the camera's rate; 0 when the app did not pass one.
+  double requested_fps   = 0.0;
   int  target_bitrate    = 0;  // <=0 means use dynamic default ladder.
   int  audio_bitrate     = 0;
 };
