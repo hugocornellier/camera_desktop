@@ -2,7 +2,8 @@
 
 // TEST ONLY. A live Media Foundation source that behaves like a webcam but
 // produces solid red YUY2 frames, so CI machines without a camera can run the
-// real capture pipeline end to end. Compiled into the plugin only when the
+// real capture pipeline end to end. It offers 640x480 and 320x240 at 15, 30
+// and 60 fps, and delivers frames at the rate of the selected media type. Compiled into the plugin only when the
 // CAMERA_DESKTOP_FAKE_CAMERA environment variable is set at build time (see
 // CMakeLists.txt); release builds never contain it.
 

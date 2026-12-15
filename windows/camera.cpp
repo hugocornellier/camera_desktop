@@ -11,6 +11,7 @@
 #include <sstream>
 
 #include "fake_camera_source.h"
+#include "frame_rate_selection.h"
 #include "logging.h"
 #include "photo_handler.h"
 #include "pixel_utils.h"
@@ -104,21 +105,24 @@ namespace {
 // per-mode diagnostics.
 constexpr bool kVerboseMediaTypeLog = false;
 
-// Finds the best available device media type for the given stream that is
-// at or below max_height and at or above min_framerate.
-// Prefers higher resolution; among equal resolutions, higher frame rate.
+// Finds the device media type to use for the given stream: the size the
+// resolution preset selects (the biggest at or below max_height among modes
+// at or above min_framerate), at the highest rate, or, when requested_fps > 0
+// (MediaSettings.fps), at the supported rate for requested_fps. See
+// frame_rate_selection::SelectMode.
 bool FindBestMediaType(DWORD stream_index, IMFCaptureSource* source,
                        IMFMediaType** out_type, uint32_t max_height,
                        uint32_t* out_width, uint32_t* out_height,
                        float* out_fps = nullptr,
-                       float min_framerate = 15.0f) {
+                       float min_framerate = 15.0f,
+                       double requested_fps = 0.0) {
   DebugLog("FindBestMediaType: stream=" + std::to_string(stream_index) +
            " max_height=" + std::to_string(max_height) +
-           " min_fps=" + std::to_string(static_cast<int>(min_framerate)));
+           " min_fps=" + std::to_string(static_cast<int>(min_framerate)) +
+           " requested_fps=" + std::to_string(requested_fps));
 
-  ComPtr<IMFMediaType> best;
-  uint32_t best_w = 0, best_h = 0;
-  float best_fps = 0.0f;
+  std::vector<frame_rate_selection::Mode> modes;
+  std::vector<ComPtr<IMFMediaType>> types;
   int examined = 0;
   int rej_no_rate = 0, rej_fps = 0, rej_no_size = 0, rej_height = 0;
 
@@ -137,15 +141,7 @@ bool FindBestMediaType(DWORD stream_index, IMFCaptureSource* source,
                  "] rejected (no frame rate attribute)");
       continue;
     }
-    float fps = static_cast<float>(num) / static_cast<float>(den);
-    if (fps < min_framerate) {
-      ++rej_fps;
-      if (kVerboseMediaTypeLog)
-        DebugLog("FindBestMediaType: type[" + std::to_string(i) +
-                 "] rejected (fps=" + std::to_string(fps) +
-                 " < min=" + std::to_string(min_framerate) + ")");
-      continue;
-    }
+    const double fps = static_cast<double>(num) / static_cast<double>(den);
 
     UINT32 w = 0, h = 0;
     if (FAILED(MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &w, &h))) {
@@ -155,37 +151,38 @@ bool FindBestMediaType(DWORD stream_index, IMFCaptureSource* source,
                  "] rejected (no frame size attribute)");
       continue;
     }
-    if (h > max_height) {
+    // Counted for the log only; SelectMode applies these limits.
+    if (fps < min_framerate) {
+      ++rej_fps;
+    } else if (h > max_height) {
       ++rej_height;
-      if (kVerboseMediaTypeLog)
-        DebugLog("FindBestMediaType: type[" + std::to_string(i) + "] " +
-                 std::to_string(w) + "x" + std::to_string(h) +
-                 " rejected (height > max " + std::to_string(max_height) + ")");
-      continue;
     }
-
-    if (w > best_w || h > best_h || (w == best_w && h == best_h && fps > best_fps)) {
-      type.CopyTo(&best);
-      best_w = w;
-      best_h = h;
-      best_fps = fps;
-    }
+    if (kVerboseMediaTypeLog)
+      DebugLog("FindBestMediaType: type[" + std::to_string(i) + "] " +
+               std::to_string(w) + "x" + std::to_string(h) + "@" +
+               std::to_string(fps));
+    modes.push_back({w, h, fps});
+    types.push_back(type);
   }
 
+  const int best = frame_rate_selection::SelectMode(
+      modes, max_height, static_cast<double>(min_framerate), requested_fps);
+
   DebugLog("FindBestMediaType: examined " + std::to_string(examined) +
-           " type(s) (rejected " + std::to_string(rej_fps) + " fps, " +
-           std::to_string(rej_height) + " height, " +
+           " type(s) (below min fps " + std::to_string(rej_fps) +
+           ", above max height " + std::to_string(rej_height) + ", " +
            std::to_string(rej_no_rate) + " no-rate, " +
            std::to_string(rej_no_size) + " no-size), best=" +
-           (best ? std::to_string(best_w) + "x" + std::to_string(best_h) +
-                       "@" + std::to_string(static_cast<int>(best_fps + 0.5f)) + "fps"
-                 : "none"));
+           (best >= 0 ? std::to_string(modes[best].width) + "x" +
+                            std::to_string(modes[best].height) + "@" +
+                            std::to_string(modes[best].fps) + "fps"
+                      : "none"));
 
-  if (!best) return false;
-  best.CopyTo(out_type);
-  if (out_width)  *out_width  = best_w;
-  if (out_height) *out_height = best_h;
-  if (out_fps)    *out_fps    = best_fps;
+  if (best < 0) return false;
+  types[best].CopyTo(out_type);
+  if (out_width)  *out_width  = modes[best].width;
+  if (out_height) *out_height = modes[best].height;
+  if (out_fps)    *out_fps    = static_cast<float>(modes[best].fps);
   return true;
 }
 
@@ -478,12 +475,18 @@ HRESULT Camera::FindBaseMediaTypes() {
   uint32_t max_h = MaxPreviewHeightForPreset();
   DebugLog("FindBaseMediaTypes: preset=" + std::to_string(config_.resolution_preset) +
            " max_height=" + std::to_string(max_h) +
-           " target_fps=" + std::to_string(config_.target_fps));
+           " target_fps=" + std::to_string(config_.target_fps) +
+           " requested_fps=" + std::to_string(config_.requested_fps));
   uint32_t pw = 0, ph = 0;
 
+  // MediaSettings.fps, when passed, sets the camera's rate within the size the
+  // preset selects (see frame_rate_selection::SelectMode). Not passed (0), the
+  // preview runs at the highest rate of that size, as it always has.
+  const double requested = config_.requested_fps;
   if (!FindBestMediaType(
           (DWORD)MF_CAPTURE_ENGINE_PREFERRED_SOURCE_STREAM_FOR_VIDEO_PREVIEW,
-          source.Get(), &base_preview_media_type_, max_h, &pw, &ph)) {
+          source.Get(), &base_preview_media_type_, max_h, &pw, &ph, nullptr,
+          15.0f, requested)) {
     DebugLog("FindBaseMediaTypes: no suitable preview media type found");
     return E_FAIL;
   }
@@ -493,22 +496,31 @@ HRESULT Camera::FindBaseMediaTypes() {
   uint32_t rw = 0, rh = 0;
   float rfps = 0.0f;
   const uint32_t max_record_h = MaxRecordHeightForPreset();
-  const float requested_fps = static_cast<float>(
+  const float encoder_fps = static_cast<float>(
       config_.target_fps > 0 ? config_.target_fps : 30);
 
-  bool found_record = FindBestMediaType(
-      (DWORD)MF_CAPTURE_ENGINE_PREFERRED_SOURCE_STREAM_FOR_VIDEO_RECORD,
-      source.Get(), &base_capture_media_type_, max_record_h, &rw, &rh, &rfps,
-      requested_fps);
+  // With MediaSettings.fps, record uses the same rule as the preview, so a
+  // camera with one stream records the mode it runs in. Without it, record
+  // keeps its old rule: the biggest size at or above the encoder rate.
+  bool found_record =
+      requested > 0.0
+          ? FindBestMediaType(
+                (DWORD)MF_CAPTURE_ENGINE_PREFERRED_SOURCE_STREAM_FOR_VIDEO_RECORD,
+                source.Get(), &base_capture_media_type_, max_record_h, &rw,
+                &rh, &rfps, 15.0f, requested)
+          : FindBestMediaType(
+                (DWORD)MF_CAPTURE_ENGINE_PREFERRED_SOURCE_STREAM_FOR_VIDEO_RECORD,
+                source.Get(), &base_capture_media_type_, max_record_h, &rw,
+                &rh, &rfps, encoder_fps);
 
   if (!found_record) {
     // Fallback to a permissive minimum to keep devices with sparse modes usable.
     DebugLog("FindBaseMediaTypes: first FindBestMediaType (record) failed for fps=" +
-             std::to_string(requested_fps) + ", retrying with min_fps=5.0");
+             std::to_string(encoder_fps) + ", retrying with min_fps=5.0");
     found_record = FindBestMediaType(
         (DWORD)MF_CAPTURE_ENGINE_PREFERRED_SOURCE_STREAM_FOR_VIDEO_RECORD,
         source.Get(), &base_capture_media_type_, max_record_h, &rw, &rh, &rfps,
-        5.0f);
+        5.0f, requested);
   }
 
   if (!found_record) {

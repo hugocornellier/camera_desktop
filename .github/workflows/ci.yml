@@ -161,7 +161,8 @@ jobs:
 
   # Pure C++ unit tests for the pixel helpers behind the image stream (issue
   # #9): channel order, stride/bottom-up handling, and stream-vs-texture
-  # ordering. No Flutter or camera needed.
+  # ordering; and for the Windows media type choice behind MediaSettings.fps.
+  # No Flutter or camera needed.
   test-native-linux:
     runs-on: ubuntu-latest
     steps:
@@ -175,6 +176,12 @@ jobs:
               "test/native/${t}_pixel_utils_test.cc" -o "${t}_pixel_utils_test"
             "./${t}_pixel_utils_test"
           done
+          g++ -std=c++17 -Wall -Wextra -Werror -Wconversion \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iwindows -Itest/native \
+            test/native/windows_frame_rate_selection_test.cc \
+            -o windows_frame_rate_selection_test
+          ./windows_frame_rate_selection_test
 
   test-native-windows:
     runs-on: windows-latest
@@ -185,12 +192,15 @@ jobs:
         shell: cmd
         run: |
           cl /nologo /std:c++17 /W4 /WX /EHsc /utf-8 /Iwindows /Itest\native test\native\windows_pixel_utils_test.cc /Fe:windows_pixel_utils_test.exe || exit /b 1
-          windows_pixel_utils_test.exe
+          windows_pixel_utils_test.exe || exit /b 1
+          cl /nologo /std:c++17 /W4 /WX /EHsc /utf-8 /Iwindows /Itest\native test\native\windows_frame_rate_selection_test.cc /Fe:windows_frame_rate_selection_test.exe || exit /b 1
+          windows_frame_rate_selection_test.exe
 
   # End-to-end image stream check on Linux without real hardware: a
   # v4l2loopback virtual camera is fed a solid red picture, and the example's
   # integration test asserts the streamed bytes are really BGRA (red in byte 2)
-  # on both the FFI and MethodChannel paths.
+  # on both the FFI and MethodChannel paths. A second test measures the rate
+  # MediaSettings.fps delivers.
   test-linux-stream-e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -254,15 +264,21 @@ jobs:
           cd example
           xvfb-run -a flutter test integration_test/image_stream_format_test.dart \
             -d linux --dart-define=EXPECT_RED_CAMERA=true
+      - name: Run the frame rate integration test
+        run: |
+          cd example
+          xvfb-run -a flutter test integration_test/frame_rate_test.dart \
+            -d linux --dart-define=FRAME_RATE_TEST_CAMERA=linux-loopback
       - name: Feeder log
         if: always()
         run: cat feeder.log || true
 
   # End-to-end image stream check on Windows without a webcam: the plugin is
-  # built with a test-only fake camera (solid red YUY2 frames, see
-  # windows/fake_camera_source.h) that feeds the real Media Foundation capture
-  # engine, and the integration test asserts the streamed bytes are really
-  # BGRA (red in byte 2) on both the FFI and MethodChannel paths.
+  # built with a test-only fake camera (solid red YUY2 frames at 15, 30 or 60
+  # fps, see windows/fake_camera_source.h) that feeds the real Media
+  # Foundation capture engine, and the integration test asserts the streamed
+  # bytes are really BGRA (red in byte 2) on both the FFI and MethodChannel
+  # paths. A second test measures the rate MediaSettings.fps delivers.
   test-windows-stream-e2e:
     runs-on: windows-latest
     timeout-minutes: 30
@@ -288,6 +304,14 @@ jobs:
           flutter test integration_test/image_stream_format_test.dart \
             -d windows --dart-define=EXPECT_RED_CAMERA=true -v 2>&1 \
             | tee ../e2e.log | grep -E "stream-format-test|tests passed|failed|Error|Exception"
+      - name: Run the frame rate integration test
+        shell: bash
+        run: |
+          set -o pipefail
+          cd example
+          flutter test integration_test/frame_rate_test.dart \
+            -d windows --dart-define=FRAME_RATE_TEST_CAMERA=windows-fake -v 2>&1 \
+            | tee ../e2e-fps.log | grep -E "frame-rate|tests passed|failed|Error|Exception"
       - name: Plugin and fake camera log
         if: always()
         shell: bash
