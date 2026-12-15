@@ -9,18 +9,20 @@ class ImageStreamFFI {
     //   int32_t width (4 bytes, offset 8)
     //   int32_t height (4 bytes, offset 12)
     //   int32_t bytes_per_row (4 bytes, offset 16)
-    //   int32_t format (4 bytes, offset 20) -- 0=BGRA, 1=RGBA, 2=NV12
+    //   int32_t format (4 bytes, offset 20) -- 0=BGRA, 1=RGBA, 2=NV12 video
+    //                                          range, 3=NV12 full range
     //   int32_t ready (4 bytes, offset 24) -- 1=ready for Dart, 0=being written
     //   int32_t plane1_bytes_per_row (4 bytes, offset 28) -- NV12 only, else 0
     //   uint8_t pixels[] (offset 32)
     //
     // BGRA: one plane of bytes_per_row * height bytes.
-    // NV12 (kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange): the Y plane
+    // NV12 (kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange or FullRange): the Y plane
     // (bytes_per_row * height bytes), immediately followed by the interleaved
     // CbCr plane (plane1_bytes_per_row * ((height + 1) / 2) bytes).
     static let headerSize = 32
     static let formatBGRA: Int32 = 0
     static let formatNV12: Int32 = 2
+    static let formatNV12FullRange: Int32 = 3
 
     private var buffers: (UnsafeMutableRawPointer?, UnsafeMutableRawPointer?) = (nil, nil)
     private var bufferSizes: (Int, Int) = (0, 0)
@@ -135,12 +137,15 @@ class ImageStreamFFI {
         let bytesPerRow: Int
         var plane1BytesPerRow = 0
         if CVPixelBufferIsPlanar(pixelBuffer) {
-            guard CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            let type = CVPixelBufferGetPixelFormatType(pixelBuffer)
+            guard type == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                    || type == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
                   CVPixelBufferGetPlaneCount(pixelBuffer) == 2,
                   let y = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0),
                   let cbcr = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1)
             else { return }
-            format = ImageStreamFFI.formatNV12
+            format = type == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                ? ImageStreamFFI.formatNV12FullRange : ImageStreamFFI.formatNV12
             bytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
             plane1BytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1)
             planes = [

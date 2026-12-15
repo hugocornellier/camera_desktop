@@ -238,6 +238,44 @@ void main() {
     });
   });
 
+  group('ImageStreamFfi full range NV12 frames', () {
+    test('format code 3 is read as yuv420 with the 420f raw format', () {
+      const width = 5, height = 4, yStride = 8, cbcrStride = 8;
+      final y = _pattern(yStride, height, 13);
+      final cbcr = _pattern(cbcrStride, (height + 1) ~/ 2, 99);
+      final buffer = _SharedBuffer(y.length + cbcr.length);
+      addTearDown(buffer.free);
+      buffer.write(
+        sequence: 1,
+        width: width,
+        height: height,
+        bytesPerRow: yStride,
+        format: imageStreamFormatNv12FullRange,
+        plane1BytesPerRow: cbcrStride,
+        planes: [y, cbcr],
+      );
+
+      final frames = <CameraImageData>[];
+      final (poller, controller) = _startPoller(buffer, frames);
+      addTearDown(controller.close);
+      addTearDown(poller.dispose);
+
+      expect(imageStreamFormatNv12FullRange, 3);
+      final frame = frames.single;
+      expect(frame.format.group, ImageFormatGroup.yuv420);
+      expect(frame.format.raw, nv12FullRangeFormatCode);
+      expect(frame.planes, hasLength(2));
+      expect(frame.planes[0].bytes, y);
+      expect(frame.planes[1].bytes, cbcr);
+      expect(frame.planes[1].bytesPerRow, cbcrStride);
+    });
+
+    test('the format code is 420f as a FourCC', () {
+      const fourCC = 0x34323066; // '4' '2' '0' 'f'
+      expect(nv12FullRangeFormatCode, fourCC);
+    });
+  });
+
   group('ImageStreamFfi BGRA frames', () {
     for (final (width, height, stride) in const <(int, int, int)>[
       (1, 1, 4),

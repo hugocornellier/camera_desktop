@@ -269,6 +269,24 @@ Linux and Windows ignore the requested `imageFormatGroup` and stream BGRA, so
 check `image.format.group` when supporting several platforms. Other groups
 (`jpeg`, `nv21`) fall back to BGRA everywhere, as on iOS.
 
+#### Full range
+
+Video range keeps luma in 16-235. For luma spanning 0-255, like an 8-bit
+grayscale image, ask for full range for that camera before it is initialized
+(this also works with `CameraController`):
+
+```dart
+(CameraPlatform.instance as CameraDesktopPlugin).setCameraSettings(
+  camera,
+  const CameraDesktopSettings(yuv420Range: CameraDesktopYuvRange.full),
+);
+```
+
+Frames then have `image.format.raw` `875704422` (`'420f'`,
+`kCVPixelFormatType_420YpCbCr8BiPlanarFullRange`) and the same layout.
+`setCameraSettings(camera, null)` returns the camera to the defaults. Linux and
+Windows ignore the setting.
+
 ## Platform Capabilities
 
 Query what the current platform supports at runtime:

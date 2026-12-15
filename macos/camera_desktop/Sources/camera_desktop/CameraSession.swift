@@ -98,11 +98,15 @@ class CameraSession: NSObject {
     // MARK: - Initialization
 
     /// Maps a Dart `ImageFormatGroup` name to the video output's pixel format,
-    /// like `camera_avfoundation`: `yuv420` selects 4:2:0 bi-planar video range
-    /// (NV12); anything else, including `unknown` and unsupported groups,
-    /// selects BGRA.
-    static func pixelFormat(forImageFormatGroup group: String?) -> OSType {
-        group == "yuv420" ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA
+    /// like `camera_avfoundation`: `yuv420` selects 4:2:0 bi-planar (NV12),
+    /// video range (`420v`, luma 16-235) unless [fullRange] (`420f`, luma
+    /// 0-255, from `CameraDesktopSettings.yuv420Range`); anything else,
+    /// including `unknown` and unsupported groups, selects BGRA.
+    static func pixelFormat(forImageFormatGroup group: String?, fullRange: Bool = false) -> OSType {
+        guard group == "yuv420" else { return kCVPixelFormatType_32BGRA }
+        return fullRange
+            ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
     }
 
     /// Initializes the AVCaptureSession. Responds asynchronously when the first frame arrives.

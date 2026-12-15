@@ -14,12 +14,20 @@ import 'package:camera_desktop/camera_desktop.dart';
 /// full-resolution luma (Y) plane, plane 1 the interleaved CbCr plane at half
 /// resolution. Both delivery paths are covered: the FFI fast path (default)
 /// and the MethodChannel fallback (forced by making the poller factory return
-/// null). Other platforms ignore the request and keep streaming BGRA.
+/// null). With `CameraDesktopYuvRange.full` the frames are full range instead
+/// (`raw` 875704422, '420f'), with the same layout. Other platforms ignore the
+/// request and keep streaming BGRA.
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
 
-  for (final useFfi in <bool>[true, false]) {
-    final path = useFfi ? 'FFI' : 'MethodChannel fallback';
+  for (final (useFfi, range) in <(bool, CameraDesktopYuvRange)>[
+    (true, CameraDesktopYuvRange.video),
+    (false, CameraDesktopYuvRange.video),
+    (true, CameraDesktopYuvRange.full),
+    (false, CameraDesktopYuvRange.full),
+  ]) {
+    final path =
+        '${useFfi ? 'FFI' : 'MethodChannel fallback'}, ${range.name} range';
 
     testWidgets('yuv420 image stream frames ($path)', (
       WidgetTester tester,
@@ -42,6 +50,11 @@ void main() {
         return;
       }
 
+      plugin.setCameraSettings(
+        cameras.first,
+        CameraDesktopSettings(yuv420Range: range),
+      );
+      addTearDown(() => plugin.setCameraSettings(cameras.first, null));
       final cameraId = await plugin.createCameraWithSettings(
         cameras.first,
         const MediaSettings(resolutionPreset: ResolutionPreset.low),
@@ -84,7 +97,10 @@ void main() {
       }
 
       expect(frame.format.group, ImageFormatGroup.yuv420);
-      expect(frame.format.raw, 875704438);
+      expect(
+        frame.format.raw,
+        range == CameraDesktopYuvRange.full ? 875704422 : 875704438,
+      );
       expect(frame.planes, hasLength(2));
       final [y, cbcr] = frame.planes;
 

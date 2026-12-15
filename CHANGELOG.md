@@ -7,6 +7,7 @@
 * Linux is unchanged: it already drops frames to match `fps`, and above the camera's rate the image stream gets the camera's rate. The README now says so.
 * CI measures the delivered frame rate on Linux (a v4l2loopback camera) and Windows (the test-only fake camera, which now offers 15, 30 and 60 fps), and unit tests the Windows rate choice.
 * README: document the size each resolution preset selects on each platform (#17).
+* macOS: full range `yuv420` image streams. `CameraDesktopPlugin.setCameraSettings(camera, CameraDesktopSettings(yuv420Range: CameraDesktopYuvRange.full))` makes that camera stream `kCVPixelFormatType_420YpCbCr8BiPlanarFullRange` frames (luma 0-255, `format.raw` `875704422`, `'420f'`) with the same layout. The default stays video range, as on iOS. Settings are per camera and apply when it is next initialized, so they also work with `CameraController`. Linux and Windows ignore the setting.
 
 ## 2.1.0
 

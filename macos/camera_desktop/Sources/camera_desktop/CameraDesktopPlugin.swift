@@ -220,7 +220,8 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
         guard let session = findSession(call: call, result: result) else { return }
         let args = call.arguments as? [String: Any]
         let pixelFormat = CameraSession.pixelFormat(
-            forImageFormatGroup: args?["imageFormatGroup"] as? String)
+            forImageFormatGroup: args?["imageFormatGroup"] as? String,
+            fullRange: args?["yuv420Range"] as? String == "full")
         session.initialize(pixelFormat: pixelFormat, result: result)
     }
 

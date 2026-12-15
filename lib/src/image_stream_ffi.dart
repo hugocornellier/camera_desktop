@@ -12,6 +12,10 @@ const int imageStreamFormatBgra = 0;
 /// (`kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange`).
 const int imageStreamFormatNv12 = 2;
 
+/// [ImageStreamBuffer.format] of a bi-planar 4:2:0 full range frame
+/// (`kCVPixelFormatType_420YpCbCr8BiPlanarFullRange`).
+const int imageStreamFormatNv12FullRange = 3;
+
 /// FFI struct matching the native ImageStreamBuffer layout (32-byte header).
 ///
 /// Layout:
@@ -19,7 +23,8 @@ const int imageStreamFormatNv12 = 2;
 ///   int32_t width         (offset 8)
 ///   int32_t height        (offset 12)
 ///   int32_t bytes_per_row (offset 16)
-///   int32_t format        (offset 20)  -- 0=BGRA, 1=RGBA, 2=NV12
+///   int32_t format        (offset 20)  -- 0=BGRA, 1=RGBA, 2=NV12 video
+///                                         range, 3=NV12 full range
 ///   int32_t ready         (offset 24)  -- 1=Dart may read, 0=native writing
 ///   int32_t plane1_bytes_per_row (offset 28) -- NV12 only, else unused
 ///   uint8_t pixels[]      (offset 32)
@@ -45,8 +50,8 @@ final class ImageStreamBuffer extends Struct {
   @Int32()
   external int bytesPerRow;
 
-  /// Pixel format: [imageStreamFormatBgra], 1 = RGBA (unused), or
-  /// [imageStreamFormatNv12].
+  /// Pixel format: [imageStreamFormatBgra], 1 = RGBA (unused),
+  /// [imageStreamFormatNv12] or [imageStreamFormatNv12FullRange].
   @Int32()
   external int format;
 
@@ -284,7 +289,9 @@ class ImageStreamFfi implements ImageStreamPoller {
     final bytesPerRow = buf.bytesPerRow;
     final format = buf.format;
     final plane1BytesPerRow = buf.plane1BytesPerRow;
-    final nv12 = format == imageStreamFormatNv12;
+    final nv12 =
+        format == imageStreamFormatNv12 ||
+        format == imageStreamFormatNv12FullRange;
     final plane0Size = bytesPerRow * height;
     final plane1Size = nv12 ? plane1BytesPerRow * ((height + 1) ~/ 2) : 0;
 
@@ -303,6 +310,7 @@ class ImageStreamFfi implements ImageStreamPoller {
         nv12CameraImage(
           width: width,
           height: height,
+          fullRange: format == imageStreamFormatNv12FullRange,
           yBytes: plane0,
           yBytesPerRow: bytesPerRow,
           cbcrBytes: plane1,
@@ -353,22 +361,29 @@ class ImageStreamFfi implements ImageStreamPoller {
 /// `camera_avfoundation`.
 const int nv12VideoRangeFormatCode = 875704438;
 
+/// `kCVPixelFormatType_420YpCbCr8BiPlanarFullRange` ('420f'), the
+/// [CameraImageFormat.raw] value of `ImageFormatGroup.yuv420` frames with
+/// `CameraDesktopYuvRange.full`.
+const int nv12FullRangeFormatCode = 875704422;
+
 /// A bi-planar 4:2:0 frame laid out like `camera_avfoundation`'s
 /// `ImageFormatGroup.yuv420` frames: plane 0 is luma (Y, one byte per pixel),
 /// plane 1 is interleaved chroma (Cb, Cr) at half resolution in both
-/// directions.
+/// directions. [fullRange] frames (luma 0-255) have [nv12FullRangeFormatCode]
+/// as their raw format, others [nv12VideoRangeFormatCode].
 CameraImageData nv12CameraImage({
   required int width,
   required int height,
+  bool fullRange = false,
   required Uint8List yBytes,
   required int yBytesPerRow,
   required Uint8List cbcrBytes,
   required int cbcrBytesPerRow,
 }) {
   return CameraImageData(
-    format: const CameraImageFormat(
+    format: CameraImageFormat(
       ImageFormatGroup.yuv420,
-      raw: nv12VideoRangeFormatCode,
+      raw: fullRange ? nv12FullRangeFormatCode : nv12VideoRangeFormatCode,
     ),
     width: width,
     height: height,
