@@ -647,6 +647,130 @@ void main() {
       },
     );
 
+    test('setCameraSettings sends yuv420Range for that camera only, until '
+        'cleared', () async {
+      const camera = CameraDescription(
+        name: 'Test Camera (abc)',
+        lensDirection: CameraLensDirection.external,
+        sensorOrientation: 0,
+      );
+      const other = CameraDescription(
+        name: 'Other Camera (def)',
+        lensDirection: CameraLensDirection.external,
+        sensorOrientation: 0,
+      );
+      Future<Map<Object?, Object?>> initArgs(CameraDescription c) async {
+        final id = await plugin.createCamera(c, ResolutionPreset.high);
+        await plugin.initializeCamera(
+          id,
+          imageFormatGroup: ImageFormatGroup.yuv420,
+        );
+        await plugin.dispose(id);
+        return log.lastWhere((call) => call.method == 'initialize').arguments
+            as Map<Object?, Object?>;
+      }
+
+      plugin.setCameraSettings(
+        camera,
+        const CameraDesktopSettings(yuv420Range: CameraDesktopYuvRange.full),
+      );
+      expect((await initArgs(camera))['yuv420Range'], 'full');
+      expect((await initArgs(other)).containsKey('yuv420Range'), isFalse);
+
+      // The default is not sent.
+      plugin.setCameraSettings(camera, const CameraDesktopSettings());
+      expect((await initArgs(camera)).containsKey('yuv420Range'), isFalse);
+
+      plugin.setCameraSettings(
+        camera,
+        const CameraDesktopSettings(yuv420Range: CameraDesktopYuvRange.full),
+      );
+      plugin.setCameraSettings(camera, null);
+      expect((await initArgs(camera)).containsKey('yuv420Range'), isFalse);
+    });
+
+    test('a full range camera\'s fallback frames are 420f; other range '
+        'frames are dropped', () async {
+      const fullRangeCamera = CameraDescription(
+        name: 'Full Range Camera (abc)',
+        lensDirection: CameraLensDirection.external,
+        sensorOrientation: 0,
+      );
+      const videoRangeCamera = CameraDescription(
+        name: 'Video Range Camera (def)',
+        lensDirection: CameraLensDirection.external,
+        sensorOrientation: 0,
+      );
+      // A camera id per camera (the shared mock always returns 1).
+      var nextId = 1;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (MethodCall call) async {
+            log.add(call);
+            return switch (call.method) {
+              'create' => {'cameraId': nextId, 'textureId': nextId++},
+              'initialize' => {'previewWidth': 2.0, 'previewHeight': 2.0},
+              _ => null,
+            };
+          });
+      plugin.setCameraSettings(
+        fullRangeCamera,
+        const CameraDesktopSettings(yuv420Range: CameraDesktopYuvRange.full),
+      );
+      addTearDown(() => plugin.setCameraSettings(fullRangeCamera, null));
+
+      Future<(int, List<CameraImageData>)> open(CameraDescription c) async {
+        final id = await plugin.createCamera(c, ResolutionPreset.high);
+        await plugin.initializeCamera(
+          id,
+          imageFormatGroup: ImageFormatGroup.yuv420,
+        );
+        final frames = <CameraImageData>[];
+        final subscription = plugin
+            .onStreamedFrameAvailable(id)
+            .listen(frames.add);
+        addTearDown(subscription.cancel);
+        await Future<void>.delayed(Duration.zero);
+        return (id, frames);
+      }
+
+      Future<void> send(int cameraId, int formatCode) => _sendNativeCall(
+        channel,
+        MethodCall('imageStreamFrame', <String, Object>{
+          'cameraId': cameraId,
+          'width': 2,
+          'height': 2,
+          'formatCode': formatCode,
+          'planes': <Object>[
+            <String, Object>{
+              'bytes': Uint8List.fromList([0, 85, 170, 255]),
+              'bytesPerRow': 2,
+              'width': 2,
+              'height': 2,
+            },
+            <String, Object>{
+              'bytes': Uint8List.fromList([128, 128]),
+              'bytesPerRow': 2,
+              'width': 1,
+              'height': 1,
+            },
+          ],
+        }),
+      );
+
+      final (fullId, fullFrames) = await open(fullRangeCamera);
+      final (videoId, videoFrames) = await open(videoRangeCamera);
+
+      await send(fullId, 875704422); // '420f'
+      await send(fullId, 875704438); // '420v': not what it was set up for
+      await send(videoId, 875704422); // '420f': not what it was set up for
+      await send(videoId, 875704438); // '420v'
+
+      expect(fullFrames.map((f) => f.format.raw), [875704422]);
+      expect(fullFrames.single.format.group, ImageFormatGroup.yuv420);
+      expect(fullFrames.single.planes[0].bytes, [0, 85, 170, 255]);
+      expect(videoFrames.map((f) => f.format.raw), [875704438]);
+    });
+
     test('cancelling while startImageStream is in flight stops the stream '
         'with its real handle and never starts a poller', () async {
       final startCompleter = Completer<Object?>();

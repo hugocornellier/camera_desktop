@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:stream_transform/stream_transform.dart';
 
+import 'camera_settings.dart';
 import 'image_stream_ffi.dart';
 
 /// Desktop implementation of [CameraPlatform].
@@ -83,6 +84,38 @@ class CameraDesktopPlugin extends CameraPlatform {
   /// Mapping from cameraId to textureId (separate to decouple lifecycles).
   final Map<int, int> _textureIds = {};
 
+  /// Settings from [setCameraSettings], by camera name.
+  final Map<String, CameraDesktopSettings> _settings = {};
+
+  /// Camera names, by camera id, to find a camera's settings at
+  /// initialization.
+  final Map<int, String> _cameraNames = {};
+
+  /// Cameras initialized to stream full-range `yuv420` frames: their
+  /// fallback frames are `'420f'`, everyone else's `'420v'`.
+  final Set<int> _fullRangeCameras = {};
+
+  /// Sets [camera]'s settings beyond the `camera` API (null: the defaults).
+  /// They apply when the camera is next initialized, including by a
+  /// `CameraController`, which creates and initializes a camera in one call.
+  ///
+  /// ```dart
+  /// (CameraPlatform.instance as CameraDesktopPlugin).setCameraSettings(
+  ///   camera,
+  ///   const CameraDesktopSettings(yuv420Range: CameraDesktopYuvRange.full),
+  /// );
+  /// ```
+  void setCameraSettings(
+    CameraDescription camera,
+    CameraDesktopSettings? settings,
+  ) {
+    if (settings == null) {
+      _settings.remove(camera.name);
+    } else {
+      _settings[camera.name] = settings;
+    }
+  }
+
   /// Broadcast stream for all camera events, filtered by cameraId downstream.
   final StreamController<CameraEvent> _eventStreamController =
       StreamController<CameraEvent>.broadcast();
@@ -132,7 +165,13 @@ class CameraDesktopPlugin extends CameraPlatform {
           final height = args['height']! as int;
           final planes = args['planes'] as List<Object?>?;
           if (planes != null) {
-            final frame = _planarFrame(args, width, height, planes);
+            final frame = _planarFrame(
+              args,
+              width,
+              height,
+              planes,
+              fullRange: _fullRangeCameras.contains(cameraId),
+            );
             if (frame != null) controller.add(frame);
             return;
           }
@@ -163,14 +202,19 @@ class CameraDesktopPlugin extends CameraPlatform {
 
   /// Builds an NV12 MethodChannel fallback frame (`formatCode` + two
   /// `planes`, sent by macOS for `ImageFormatGroup.yuv420`), or returns null
-  /// for any other planar layout.
+  /// for any other planar layout. A [fullRange] camera sends `'420f'`
+  /// frames, others `'420v'`.
   static CameraImageData? _planarFrame(
     Map<Object?, Object?> args,
     int width,
     int height,
-    List<Object?> planes,
-  ) {
-    if (args['formatCode'] != nv12VideoRangeFormatCode || planes.length != 2) {
+    List<Object?> planes, {
+    required bool fullRange,
+  }) {
+    final expected = fullRange
+        ? nv12FullRangeFormatCode
+        : nv12VideoRangeFormatCode;
+    if (args['formatCode'] != expected || planes.length != 2) {
       return null;
     }
     final y = planes[0]! as Map<Object?, Object?>;
@@ -178,6 +222,7 @@ class CameraDesktopPlugin extends CameraPlatform {
     return nv12CameraImage(
       width: width,
       height: height,
+      fullRange: fullRange,
       yBytes: y['bytes']! as Uint8List,
       yBytesPerRow: y['bytesPerRow']! as int,
       cbcrBytes: cbcr['bytes']! as Uint8List,
@@ -264,6 +309,7 @@ class CameraDesktopPlugin extends CameraPlatform {
       final cameraId = result!['cameraId'] as int;
       final textureId = result['textureId'] as int;
       _textureIds[cameraId] = textureId;
+      _cameraNames[cameraId] = cameraDescription.name;
       return cameraId;
     } on PlatformException catch (e) {
       throw CameraException(e.code, e.message);
@@ -275,11 +321,23 @@ class CameraDesktopPlugin extends CameraPlatform {
     int cameraId, {
     ImageFormatGroup imageFormatGroup = ImageFormatGroup.unknown,
   }) async {
+    final settings = _settings[_cameraNames[cameraId]];
+    final fullRange = settings?.yuv420Range == CameraDesktopYuvRange.full;
     try {
       final result = await _channel.invokeMapMethod<String, dynamic>(
         'initialize',
-        {'cameraId': cameraId, 'imageFormatGroup': imageFormatGroup.name()},
+        {
+          'cameraId': cameraId,
+          'imageFormatGroup': imageFormatGroup.name(),
+          // only when not the default (macOS reads it; others ignore it)
+          if (fullRange) 'yuv420Range': 'full',
+        },
       );
+      if (fullRange && imageFormatGroup == ImageFormatGroup.yuv420) {
+        _fullRangeCameras.add(cameraId);
+      } else {
+        _fullRangeCameras.remove(cameraId);
+      }
       _eventStreamController.add(
         CameraInitializedEvent(
           cameraId,
@@ -319,6 +377,8 @@ class CameraDesktopPlugin extends CameraPlatform {
     } on PlatformException catch (_) {
     } finally {
       _textureIds.remove(cameraId);
+      _cameraNames.remove(cameraId);
+      _fullRangeCameras.remove(cameraId);
       final imageController = _imageStreamControllers.remove(cameraId);
       if (imageController != null && !imageController.isClosed) {
         imageController.close();

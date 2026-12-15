@@ -251,6 +251,22 @@ class PixelFormatSelectionTests: XCTestCase {
                    "the format.raw Dart reports for yuv420 frames")
   }
 
+  func testYuv420FullRangeSelectsNV12FullRange() {
+    XCTAssertEqual(CameraSession.pixelFormat(forImageFormatGroup: "yuv420", fullRange: true),
+                   kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+    XCTAssertEqual(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, 875704422,
+                   "the format.raw Dart reports for full range yuv420 frames")
+    XCTAssertEqual(CameraSession.pixelFormat(forImageFormatGroup: "yuv420", fullRange: false),
+                   kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+  }
+
+  func testFullRangeOnlyAffectsYuv420() {
+    for name in ["bgra8888", "jpeg", "unknown", nil] as [String?] {
+      XCTAssertEqual(CameraSession.pixelFormat(forImageFormatGroup: name, fullRange: true),
+                     kCVPixelFormatType_32BGRA, "\(String(describing: name))")
+    }
+  }
+
   func testEveryOtherGroupSelectsBGRA() {
     // Every other Dart ImageFormatGroup name, plus no value and near misses.
     let others: [String?] = ["bgra8888", "jpeg", "nv21", "unknown", nil, "",
@@ -387,15 +403,40 @@ class ImageStreamFFINV12Tests: XCTestCase {
   }
 
   func testOtherPlanarFormatsAreNotWritten() throws {
-    // Full range NV12 and three-plane 4:2:0 are not what yuv420 selects, so
-    // they must not be written with the NV12 label.
-    for format in [kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-                   kCVPixelFormatType_420YpCbCr8Planar] {
-      let pb = try XCTUnwrap(TestPixelBuffers.make(width: 16, height: 16, format: format))
+    // Three-plane 4:2:0 is not what yuv420 selects, so it must not be written
+    // with an NV12 label.
+    let format = kCVPixelFormatType_420YpCbCr8Planar
+    let pb = try XCTUnwrap(TestPixelBuffers.make(width: 16, height: 16, format: format))
+    let ffi = ImageStreamFFI()
+    ffi.writeFrame(pixelBuffer: pb, cameraId: 1)
+    XCTAssertNil(ffi.getBufferPointer())
+    XCTAssertEqual(ffi.allocatedByteCount, 0)
+  }
+
+  func testWriteFrameFullRangeNV12IsLabelledFullRange() throws {
+    // CameraDesktopYuvRange.full: the same layout as NV12, format code 3.
+    for (w, h, alignment, ioSurface) in nv12Cases {
+      let label = "\(w)x\(h) align \(alignment) ioSurface \(ioSurface)"
+      let pb = try XCTUnwrap(TestPixelBuffers.make(
+        width: w, height: h, format: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+        alignment: alignment, ioSurface: ioSurface), label)
+      TestPixelBuffers.fillPattern(pb)
+      let yStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
+      let cStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1)
+      let y = TestPixelBuffers.bytes(pb, 0)
+      let cbcr = TestPixelBuffers.bytes(pb, 1)
+
       let ffi = ImageStreamFFI()
-      ffi.writeFrame(pixelBuffer: pb, cameraId: 1)
-      XCTAssertNil(ffi.getBufferPointer(), "format \(format)")
-      XCTAssertEqual(ffi.allocatedByteCount, 0, "format \(format)")
+      ffi.writeFrame(pixelBuffer: pb, cameraId: 3)
+      let p = try XCTUnwrap(ffi.getBufferPointer(), label)
+      XCTAssertEqual(header(p), Header(
+        sequence: 1, width: Int32(w), height: Int32(h), bytesPerRow: Int32(yStride),
+        format: ImageStreamFFI.formatNV12FullRange, ready: 1,
+        plane1BytesPerRow: Int32(cStride)), label)
+      XCTAssertEqual(ImageStreamFFI.formatNV12FullRange, 3)
+      XCTAssertEqual(payload(p, offset: 0, count: y.count), y, "Y plane, \(label)")
+      XCTAssertEqual(payload(p, offset: y.count, count: cbcr.count), cbcr,
+                     "CbCr plane right after Y, \(label)")
     }
   }
 }
