@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "camera_texture.h"
+#include "pixel_utils.h"
 #include "record_handler.h"
 
 using Microsoft::WRL::ComPtr;
@@ -58,8 +59,13 @@ class Camera : public std::enable_shared_from_this<Camera> {
 
   int64_t RegisterTexture();
 
+  // |stream_format| is the image stream's frame format for the camera's
+  // lifetime (see pixel_utils::SelectStreamFormat), like the macOS capture
+  // session's pixel format.
   void Initialize(
-      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result,
+      pixel_utils::StreamFormat stream_format =
+          pixel_utils::StreamFormat::kBgra);
 
   void TakePicture(
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
@@ -186,9 +192,12 @@ class Camera : public std::enable_shared_from_this<Camera> {
     int32_t  width;
     int32_t  height;
     int32_t  bytes_per_row;
-    int32_t  format;   // 0=BGRA, 1=RGBA
+    int32_t  format;   // 0=BGRA, 1=RGBA, 2=NV12 video, 3=NV12 full
     int32_t  ready;    // 1=Dart may read, 0=native writing
-    int32_t  _pad;
+    int32_t  plane1_bytes_per_row;  // NV12 CbCr plane, else 0
+    // BGRA: bytes_per_row * height. NV12: the Y plane (bytes_per_row *
+    // height) followed by the CbCr plane (plane1_bytes_per_row *
+    // ((height + 1) / 2)), as on macOS.
     uint8_t  pixels[1];
   };
 
@@ -197,12 +206,16 @@ class Camera : public std::enable_shared_from_this<Camera> {
   void (*image_stream_callback_)(int32_t)      = nullptr;
   int64_t            image_stream_sequence_    = 0;
   std::mutex         image_stream_ffi_mutex_;
+  // Set by Initialize before capture starts; read on the capture thread.
+  std::atomic<pixel_utils::StreamFormat> stream_format_{
+      pixel_utils::StreamFormat::kBgra};
 
   struct ImageStreamSlot {
-    std::vector<uint8_t> data;
+    std::vector<uint8_t> data;  // BGRA; ImageStreamLoop converts to NV12
     int  width  = 0;
     int  height = 0;
     bool dirty  = false;
+    pixel_utils::StreamFormat format = pixel_utils::StreamFormat::kBgra;
   };
   std::mutex              image_stream_mutex_;
   std::condition_variable image_stream_cv_;

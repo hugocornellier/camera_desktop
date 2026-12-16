@@ -7,6 +7,7 @@
 #include "pixel_utils.h"
 
 #include "check.h"
+#include "nv12_checks.h"
 
 using Bytes = std::vector<uint8_t>;
 
@@ -52,5 +53,6 @@ int main() {
   SwapsRedAndBlueKeepsGreenAndAlpha();
   DropsSourceRowPadding();
   WritesOnlyTheFrame();
+  nv12_checks::RunAll({pixel_utils::ConvertRgbaToNv12, 0, 1, 2});
   return FinishTests("linux_pixel_utils_test");
 }

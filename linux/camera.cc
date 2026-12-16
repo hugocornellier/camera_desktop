@@ -71,6 +71,25 @@ void Camera::Initialize(FlMethodCall* method_call) {
     return;
   }
 
+  // The image stream format is fixed for the camera's lifetime, like the
+  // macOS capture session's pixel format.
+  {
+    FlValue* args = fl_method_call_get_args(method_call);
+    const char* group = nullptr;
+    const char* range = nullptr;
+    if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+      FlValue* v = fl_value_lookup_string(args, "imageFormatGroup");
+      if (v != nullptr && fl_value_get_type(v) == FL_VALUE_TYPE_STRING) {
+        group = fl_value_get_string(v);
+      }
+      v = fl_value_lookup_string(args, "yuv420Range");
+      if (v != nullptr && fl_value_get_type(v) == FL_VALUE_TYPE_STRING) {
+        range = fl_value_get_string(v);
+      }
+    }
+    stream_format_.store(pixel_utils::SelectStreamFormat(group, range));
+  }
+
   state_.store(CameraState::kInitializing);
   pending_init_call_ = FL_METHOD_CALL(g_object_ref(method_call));
   first_frame_received_.store(false);
@@ -336,9 +355,21 @@ GstFlowReturn Camera::OnNewSample(GstAppSink* sink, gpointer user_data) {
     // This prevents a TOCTOU race where the pointer is nulled between the
     // check and the call.
     ImageStreamCallback cb = self->image_stream_callback_.load();
+    const pixel_utils::StreamFormat stream_format =
+        self->stream_format_.load();
+    const bool nv12 = pixel_utils::IsNv12(stream_format);
+    const bool full_range =
+        stream_format == pixel_utils::StreamFormat::kNv12FullRange;
+    // NV12 (ImageFormatGroup.yuv420): a Y plane of width bytes per row, then
+    // interleaved CbCr at half resolution, rounded up for odd sizes. The
+    // frame is already mirrored like the preview, as on macOS.
+    const int y_stride = pixel_utils::Nv12LumaStride(width);
+    const int uv_stride = pixel_utils::Nv12ChromaStride(width);
+    const size_t y_size = (size_t)y_stride * height;
     if (cb) {
       // FFI path: write to shared buffer, notify Dart directly.
-      size_t frame_size = (size_t)width * height * 4;
+      size_t frame_size = nv12 ? pixel_utils::Nv12FrameSize(width, height)
+                               : (size_t)width * height * 4;
       size_t total_size = offsetof(Camera::ImageStreamBuffer, pixels) + frame_size;
 
       if (self->image_stream_buffer_size_ < total_size) {
@@ -354,12 +385,23 @@ GstFlowReturn Camera::OnNewSample(GstAppSink* sink, gpointer user_data) {
       buf->ready = 0;
       std::atomic_thread_fence(std::memory_order_release);
 
-      pixel_utils::CopyRgbaToBgra(buf->pixels, map.data, width, height, stride);
+      if (nv12) {
+        pixel_utils::ConvertRgbaToNv12(buf->pixels, y_stride,
+                                       buf->pixels + y_size, uv_stride,
+                                       map.data, stride, width, height,
+                                       full_range);
+        buf->bytes_per_row = y_stride;
+        buf->plane1_bytes_per_row = uv_stride;
+      } else {
+        pixel_utils::CopyRgbaToBgra(buf->pixels, map.data, width, height,
+                                    stride);
+        buf->bytes_per_row = width * 4;
+        buf->plane1_bytes_per_row = 0;
+      }
 
       buf->width = width;
       buf->height = height;
-      buf->bytes_per_row = width * 4;
-      buf->format = 0;  // BGRA
+      buf->format = pixel_utils::FfiFormatCode(stream_format);
       buf->sequence = ++self->image_stream_sequence_;
 
       // C-5: release fence, guarantees all pixel and metadata writes above
@@ -371,9 +413,18 @@ GstFlowReturn Camera::OnNewSample(GstAppSink* sink, gpointer user_data) {
     } else if (self->image_stream_in_flight_->load() <
                kMaxInFlightStreamFrames) {
       // Legacy MethodChannel fallback path.
-      size_t frame_size = (size_t)width * height * 4;
+      size_t frame_size = nv12 ? pixel_utils::Nv12FrameSize(width, height)
+                               : (size_t)width * height * 4;
       uint8_t* frame_copy = (uint8_t*)g_malloc(frame_size);
-      pixel_utils::CopyRgbaToBgra(frame_copy, map.data, width, height, stride);
+      if (nv12) {
+        pixel_utils::ConvertRgbaToNv12(frame_copy, y_stride,
+                                       frame_copy + y_size, uv_stride,
+                                       map.data, stride, width, height,
+                                       full_range);
+      } else {
+        pixel_utils::CopyRgbaToBgra(frame_copy, map.data, width, height,
+                                    stride);
+      }
 
       struct ImageStreamData {
         std::shared_ptr<std::atomic<int>> in_flight;
@@ -383,6 +434,11 @@ GstFlowReturn Camera::OnNewSample(GstAppSink* sink, gpointer user_data) {
         int width;
         int height;
         size_t size;
+        // NV12 only: the planes macOS sends (formatCode + planes).
+        int64_t nv12_format_code;
+        int y_stride;
+        int uv_stride;
+        size_t y_size;
       };
 
       self->image_stream_in_flight_->fetch_add(1);
@@ -394,6 +450,11 @@ GstFlowReturn Camera::OnNewSample(GstAppSink* sink, gpointer user_data) {
       stream_data->width = width;
       stream_data->height = height;
       stream_data->size = frame_size;
+      stream_data->nv12_format_code =
+          nv12 ? pixel_utils::Nv12FormatCode(stream_format) : 0;
+      stream_data->y_stride = y_stride;
+      stream_data->uv_stride = uv_stride;
+      stream_data->y_size = y_size;
 
       g_idle_add(
           [](gpointer user_data) -> gboolean {
@@ -407,9 +468,38 @@ GstFlowReturn Camera::OnNewSample(GstAppSink* sink, gpointer user_data) {
                                      fl_value_new_int(data->width));
             fl_value_set_string_take(args, "height",
                                      fl_value_new_int(data->height));
-            fl_value_set_string_take(
-                args, "bytes",
-                fl_value_new_uint8_list(data->pixels, data->size));
+            if (data->nv12_format_code != 0) {
+              auto plane = [](const uint8_t* bytes, size_t size,
+                              int bytes_per_row, int width, int height) {
+                FlValue* p = fl_value_new_map();
+                fl_value_set_string_take(p, "bytes",
+                                         fl_value_new_uint8_list(bytes, size));
+                fl_value_set_string_take(p, "bytesPerRow",
+                                         fl_value_new_int(bytes_per_row));
+                fl_value_set_string_take(p, "width", fl_value_new_int(width));
+                fl_value_set_string_take(p, "height",
+                                         fl_value_new_int(height));
+                return p;
+              };
+              FlValue* planes = fl_value_new_list();
+              fl_value_append_take(
+                  planes, plane(data->pixels, data->y_size, data->y_stride,
+                                data->width, data->height));
+              fl_value_append_take(
+                  planes,
+                  plane(data->pixels + data->y_size,
+                        data->size - data->y_size, data->uv_stride,
+                        (data->width + 1) / 2,
+                        pixel_utils::Nv12ChromaHeight(data->height)));
+              fl_value_set_string_take(
+                  args, "formatCode",
+                  fl_value_new_int(data->nv12_format_code));
+              fl_value_set_string_take(args, "planes", planes);
+            } else {
+              fl_value_set_string_take(
+                  args, "bytes",
+                  fl_value_new_uint8_list(data->pixels, data->size));
+            }
 
             fl_method_channel_invoke_method(data->channel, "imageStreamFrame",
                                             args, nullptr, nullptr, nullptr);

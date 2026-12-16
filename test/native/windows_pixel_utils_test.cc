@@ -9,6 +9,7 @@
 #include "pixel_utils.h"
 
 #include "check.h"
+#include "nv12_checks.h"
 
 using Bytes = std::vector<uint8_t>;
 
@@ -186,5 +187,6 @@ int main() {
   FlipHorizontalMirrorsEachRow();
   StreamGetsBgraTextureGetsRgba();
   NotStreamingStillConvertsForTexture();
+  nv12_checks::RunAll({pixel_utils::ConvertBgraToNv12, 2, 1, 0});
   return FinishTests("windows_pixel_utils_test");
 }

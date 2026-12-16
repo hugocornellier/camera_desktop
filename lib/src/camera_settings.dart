@@ -21,10 +21,10 @@ class CameraDesktopSettings {
   /// The luma range of `ImageFormatGroup.yuv420` image stream frames (how
   /// frames are delivered, not how the camera captures them).
   ///
-  /// macOS only: with [CameraDesktopYuvRange.full], frames are
-  /// `kCVPixelFormatType_420YpCbCr8BiPlanarFullRange` and their
-  /// [CameraImageFormat.raw] is `875704422` (`'420f'`). Other platforms
-  /// stream BGRA and ignore it.
+  /// With [CameraDesktopYuvRange.full], frames are full range bi-planar
+  /// 4:2:0 (`kCVPixelFormatType_420YpCbCr8BiPlanarFullRange`) and their
+  /// [CameraImageFormat.raw] is `875704422` (`'420f'`), on macOS, Linux and
+  /// Windows.
   final CameraDesktopYuvRange yuv420Range;
 
   @override

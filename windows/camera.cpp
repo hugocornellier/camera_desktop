@@ -634,7 +634,8 @@ HRESULT Camera::StartPreviewInternal() {
 // ============================================================================
 
 void Camera::Initialize(
-    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result,
+    pixel_utils::StreamFormat stream_format) {
   {
     std::lock_guard<std::mutex> lk(state_mutex_);
     if (state_ != CameraState::kCreated) {
@@ -643,6 +644,7 @@ void Camera::Initialize(
     }
     state_ = CameraState::kInitializing;
   }
+  stream_format_.store(stream_format);
 
   {
     std::lock_guard<std::mutex> lk(pending_mutex_);
@@ -1260,12 +1262,18 @@ void Camera::UnregisterImageStreamCallback() {
 }
 
 void Camera::PostImageStreamFrame(const uint8_t* data, int width, int height) {
-  const size_t frame_size = static_cast<size_t>(width) * height * 4;
+  const size_t bgra_size = static_cast<size_t>(width) * height * 4;
+  const pixel_utils::StreamFormat stream_format = stream_format_.load();
+  const bool nv12 = pixel_utils::IsNv12(stream_format);
   void (*cb)(int32_t) = nullptr;
 
   {
     std::lock_guard<std::mutex> lk(image_stream_ffi_mutex_);
     if (image_stream_callback_) {
+      // NV12 (ImageFormatGroup.yuv420): a Y plane of width bytes per row,
+      // then interleaved CbCr at half resolution, rounded up for odd sizes.
+      const size_t frame_size =
+          nv12 ? pixel_utils::Nv12FrameSize(width, height) : bgra_size;
       const size_t total_size = offsetof(ImageStreamBuffer, pixels) + frame_size;
       if (image_stream_buffer_size_ < total_size) {
         free(image_stream_buffer_);
@@ -1280,11 +1288,24 @@ void Camera::PostImageStreamFrame(const uint8_t* data, int width, int height) {
       // must be visible before ready=1.
       buf->ready    = 0;
       std::atomic_thread_fence(std::memory_order_release);
-      std::memcpy(buf->pixels, data, frame_size);
+      if (nv12) {
+        const int y_stride = pixel_utils::Nv12LumaStride(width);
+        const int uv_stride = pixel_utils::Nv12ChromaStride(width);
+        pixel_utils::ConvertBgraToNv12(
+            buf->pixels, y_stride,
+            buf->pixels + static_cast<size_t>(y_stride) * height, uv_stride,
+            data, width * 4, width, height,
+            stream_format == pixel_utils::StreamFormat::kNv12FullRange);
+        buf->bytes_per_row        = y_stride;
+        buf->plane1_bytes_per_row = uv_stride;
+      } else {
+        std::memcpy(buf->pixels, data, bgra_size);
+        buf->bytes_per_row        = width * 4;
+        buf->plane1_bytes_per_row = 0;
+      }
       buf->width        = width;
       buf->height       = height;
-      buf->bytes_per_row = width * 4;
-      buf->format       = 0;  // BGRA
+      buf->format       = pixel_utils::FfiFormatCode(stream_format);
       buf->sequence     = ++image_stream_sequence_;
       std::atomic_thread_fence(std::memory_order_release);
       buf->ready        = 1;
@@ -1295,14 +1316,62 @@ void Camera::PostImageStreamFrame(const uint8_t* data, int width, int height) {
   if (cb) {
     cb(camera_id_);
   } else {
+    // The capture thread only copies; ImageStreamLoop converts to NV12.
     std::lock_guard<std::mutex> lk(image_stream_mutex_);
-    image_stream_slot_.data.assign(data, data + frame_size);
+    image_stream_slot_.data.assign(data, data + bgra_size);
     image_stream_slot_.width  = width;
     image_stream_slot_.height = height;
+    image_stream_slot_.format = stream_format;
     image_stream_slot_.dirty  = true;
     image_stream_cv_.notify_one();
   }
 }
+
+namespace {
+
+// The MethodChannel arguments of one fallback frame: `bytes` for BGRA, or
+// `formatCode` and two `planes` for NV12, as macOS sends them.
+flutter::EncodableMap ImageStreamFrameArgs(int camera_id, int width,
+                                           int height,
+                                           pixel_utils::StreamFormat format,
+                                           std::vector<uint8_t> bgra) {
+  using flutter::EncodableValue;
+  flutter::EncodableMap args{
+      {EncodableValue("cameraId"), EncodableValue(camera_id)},
+      {EncodableValue("width"), EncodableValue(width)},
+      {EncodableValue("height"), EncodableValue(height)},
+  };
+  if (!pixel_utils::IsNv12(format)) {
+    args[EncodableValue("bytes")] = EncodableValue(std::move(bgra));
+    return args;
+  }
+  const int y_stride = pixel_utils::Nv12LumaStride(width);
+  const int uv_stride = pixel_utils::Nv12ChromaStride(width);
+  const int uv_height = pixel_utils::Nv12ChromaHeight(height);
+  std::vector<uint8_t> y(static_cast<size_t>(y_stride) * height);
+  std::vector<uint8_t> uv(static_cast<size_t>(uv_stride) * uv_height);
+  pixel_utils::ConvertBgraToNv12(
+      y.data(), y_stride, uv.data(), uv_stride, bgra.data(), width * 4, width,
+      height, format == pixel_utils::StreamFormat::kNv12FullRange);
+  auto plane = [](std::vector<uint8_t> bytes, int bytes_per_row, int w,
+                  int h) {
+    return EncodableValue(flutter::EncodableMap{
+        {EncodableValue("bytes"), EncodableValue(std::move(bytes))},
+        {EncodableValue("bytesPerRow"), EncodableValue(bytes_per_row)},
+        {EncodableValue("width"), EncodableValue(w)},
+        {EncodableValue("height"), EncodableValue(h)},
+    });
+  };
+  args[EncodableValue("formatCode")] =
+      EncodableValue(pixel_utils::Nv12FormatCode(format));
+  args[EncodableValue("planes")] = EncodableValue(flutter::EncodableList{
+      plane(std::move(y), y_stride, width, height),
+      plane(std::move(uv), uv_stride, (width + 1) / 2, uv_height),
+  });
+  return args;
+}
+
+}  // namespace
 
 void Camera::ImageStreamLoop() {
   CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -1328,21 +1397,17 @@ void Camera::ImageStreamLoop() {
     if (in_flight->load() >= kMaxInFlightFrames) continue;
     in_flight->fetch_add(1);
 
+    // Converted here, off the capture thread, like the BGRA copy before.
+    auto args = std::make_shared<flutter::EncodableMap>(ImageStreamFrameArgs(
+        camera_id, local.width, local.height, local.format,
+        std::move(local.data)));
+
     platform_task_poster_(
-        [channel, camera_id, in_flight, local = std::move(local)]() mutable {
+        [channel, in_flight, args]() mutable {
           in_flight->fetch_sub(1);
           channel->InvokeMethod(
               "imageStreamFrame",
-              std::make_unique<flutter::EncodableValue>(flutter::EncodableMap{
-                  {flutter::EncodableValue("cameraId"),
-                   flutter::EncodableValue(camera_id)},
-                  {flutter::EncodableValue("width"),
-                   flutter::EncodableValue(local.width)},
-                  {flutter::EncodableValue("height"),
-                   flutter::EncodableValue(local.height)},
-                  {flutter::EncodableValue("bytes"),
-                   flutter::EncodableValue(local.data)},
-              }));
+              std::make_unique<flutter::EncodableValue>(std::move(*args)));
         }, "imageStreamFrame");
   }
 

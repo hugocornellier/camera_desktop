@@ -9,14 +9,22 @@ import 'package:camera_desktop/camera_desktop.dart';
 /// End-to-end check of `ImageFormatGroup.yuv420` image streams, using the real
 /// plugin and a real camera.
 ///
-/// On macOS the frames must match `camera_avfoundation`'s yuv420 frames on
-/// iOS: bi-planar 4:2:0 video range (`raw` 875704438, '420v'), plane 0 the
-/// full-resolution luma (Y) plane, plane 1 the interleaved CbCr plane at half
-/// resolution. Both delivery paths are covered: the FFI fast path (default)
-/// and the MethodChannel fallback (forced by making the poller factory return
-/// null). With `CameraDesktopYuvRange.full` the frames are full range instead
-/// (`raw` 875704422, '420f'), with the same layout. Other platforms ignore the
-/// request and keep streaming BGRA.
+/// On every platform the frames must match `camera_avfoundation`'s yuv420
+/// frames on iOS: bi-planar 4:2:0 video range (`raw` 875704438, '420v'),
+/// plane 0 the full-resolution luma (Y) plane, plane 1 the interleaved CbCr
+/// plane at half resolution. Both delivery paths are covered: the FFI fast
+/// path (default) and the MethodChannel fallback (forced by making the poller
+/// factory return null). With `CameraDesktopYuvRange.full`, set through
+/// `setCameraSettings`, the frames are full range instead (`raw` 875704422,
+/// '420f'), with the same layout.
+///
+/// In CI the camera is a solid red picture (v4l2loopback on Linux, the fake
+/// camera on Windows) and the test runs with
+/// `--dart-define=EXPECT_RED_CAMERA=true`, which also checks the BT.601 values
+/// of red in each range. Without it (a real camera) the picture must not be
+/// flat.
+const bool _expectRedCamera = bool.fromEnvironment('EXPECT_RED_CAMERA');
+
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
 
@@ -28,6 +36,7 @@ void main() {
   ]) {
     final path =
         '${useFfi ? 'FFI' : 'MethodChannel fallback'}, ${range.name} range';
+    final fullRange = range == CameraDesktopYuvRange.full;
 
     testWidgets('yuv420 image stream frames ($path)', (
       WidgetTester tester,
@@ -46,6 +55,7 @@ void main() {
 
       final cameras = await plugin.availableCameras();
       if (cameras.isEmpty) {
+        if (_expectRedCamera) fail('EXPECT_RED_CAMERA set but no camera found');
         markTestSkipped('No camera available on this machine.');
         return;
       }
@@ -91,16 +101,8 @@ void main() {
         '${frame.planes.map((p) => '${p.width}x${p.height}/${p.bytesPerRow}')}',
       );
 
-      if (!Platform.isMacOS) {
-        expect(frame.format.group, ImageFormatGroup.bgra8888);
-        return;
-      }
-
       expect(frame.format.group, ImageFormatGroup.yuv420);
-      expect(
-        frame.format.raw,
-        range == CameraDesktopYuvRange.full ? 875704422 : 875704438,
-      );
+      expect(frame.format.raw, fullRange ? 875704422 : 875704438);
       expect(frame.planes, hasLength(2));
       final [y, cbcr] = frame.planes;
 
@@ -118,19 +120,77 @@ void main() {
       expect(cbcr.bytesPerRow, greaterThanOrEqualTo(chromaWidth * 2));
       expect(cbcr.bytes.length, cbcr.bytesPerRow * chromaHeight);
 
-      // A camera picture is not flat. (Video range nominally puts luma in
-      // [16, 235], but cameras use some of the head- and footroom.)
-      var min = 255, max = 0;
+      if (!Platform.isMacOS) {
+        // Linux and Windows write tight planes, like the FFI header says.
+        expect(y.bytesPerRow, frame.width);
+        expect(cbcr.bytesPerRow, chromaWidth * 2);
+      }
+
+      // Luma and chroma ranges over the whole frame.
+      var min = 255, max = 0, sumY = 0;
       for (var row = 0; row < frame.height; row++) {
         for (var x = 0; x < frame.width; x++) {
           final v = y.bytes[row * y.bytesPerRow + x];
           if (v < min) min = v;
           if (v > max) max = v;
+          sumY += v;
         }
       }
+      var minC = 255, maxC = 0, sumCb = 0, sumCr = 0;
+      for (var row = 0; row < chromaHeight; row++) {
+        for (var x = 0; x < chromaWidth; x++) {
+          final cb = cbcr.bytes[row * cbcr.bytesPerRow + x * 2];
+          final cr = cbcr.bytes[row * cbcr.bytesPerRow + x * 2 + 1];
+          for (final c in [cb, cr]) {
+            if (c < minC) minC = c;
+            if (c > maxC) maxC = c;
+          }
+          sumCb += cb;
+          sumCr += cr;
+        }
+      }
+      final meanY = sumY ~/ (frame.width * frame.height);
+      final meanCb = sumCb ~/ (chromaWidth * chromaHeight);
+      final meanCr = sumCr ~/ (chromaWidth * chromaHeight);
       // ignore: avoid_print
-      print('[yuv420-test] $path luma range [$min, $max]');
-      expect(max, greaterThan(min));
+      print(
+        '[yuv420-test] $path luma range [$min, $max] mean $meanY, '
+        'chroma range [$minC, $maxC] means Cb $meanCb Cr $meanCr',
+      );
+
+      if (!Platform.isMacOS && !fullRange) {
+        // Linux and Windows convert from RGB, so video range frames stay in
+        // the nominal ranges. (Camera-made frames on macOS may use some of
+        // the head- and footroom.)
+        expect(min, greaterThanOrEqualTo(16), reason: 'video range luma');
+        expect(max, lessThanOrEqualTo(235), reason: 'video range luma');
+        expect(minC, greaterThanOrEqualTo(16), reason: 'video range chroma');
+        expect(maxC, lessThanOrEqualTo(240), reason: 'video range chroma');
+      }
+
+      if (_expectRedCamera) {
+        // BT.601 red: video range Y 81, Cb 90, Cr 240; full range Y 76,
+        // Cb 85, Cr 255. The margin covers the camera's own YUV to RGB step.
+        final (wantY, wantCb, wantCr) = fullRange
+            ? (76, 85, 255)
+            : (81, 90, 240);
+        expect(meanY, inInclusiveRange(wantY - 8, wantY + 8), reason: 'Y');
+        expect(
+          meanCb,
+          inInclusiveRange(wantCb - 10, wantCb + 10),
+          reason: 'Cb',
+        );
+        expect(
+          meanCr,
+          inInclusiveRange(wantCr - 10, wantCr + 10 > 255 ? 255 : wantCr + 10),
+          reason: 'Cr',
+        );
+        // A solid picture is flat.
+        expect(max - min, lessThanOrEqualTo(8), reason: 'flat luma');
+      } else {
+        // A camera picture is not flat.
+        expect(max, greaterThan(min));
+      }
     }, timeout: const Timeout(Duration(seconds: 90)));
   }
 
@@ -158,20 +218,47 @@ void main() {
           imageFormatGroup: ImageFormatGroup.yuv420,
         );
 
-        final photo = await plugin.takePicture(cameraId);
-        final jpeg = await photo.readAsBytes();
+        // Take the photo while a yuv420 stream runs, after its first frame,
+        // so the camera is delivering frames and the stream conversion is
+        // active.
+        final firstFrame = Completer<CameraImageData>();
+        final sub = plugin.onStreamedFrameAvailable(cameraId).listen((frame) {
+          if (!firstFrame.isCompleted) firstFrame.complete(frame);
+        });
+        final CameraImageData frame;
+        final List<int> jpeg;
+        try {
+          frame = await firstFrame.future.timeout(const Duration(seconds: 20));
+          final photo = await plugin.takePicture(cameraId);
+          jpeg = await photo.readAsBytes();
+        } finally {
+          await sub.cancel();
+        }
+        expect(frame.format.group, ImageFormatGroup.yuv420);
+        expect(
+          frame.format.raw,
+          range == CameraDesktopYuvRange.full ? 875704422 : 875704438,
+        );
         expect(jpeg.take(2), [0xFF, 0xD8], reason: 'JPEG start-of-image');
-
-        await plugin.startVideoRecording(cameraId);
-        await Future<void>.delayed(const Duration(seconds: 2));
-        final video = await plugin.stopVideoRecording(cameraId);
-        final videoLength = await video.length();
         // ignore: avoid_print
         print(
-          '[yuv420-test] ${range.name} range: photo ${jpeg.length} bytes, '
-          'video $videoLength bytes',
+          '[yuv420-test] ${range.name} range: photo ${jpeg.length} bytes '
+          'during a yuv420 stream',
         );
-        expect(videoLength, greaterThan(1000));
+
+        // Recording is only checked on macOS: the Linux CI runner has no
+        // H.264 encoder (GStreamer's x264enc), and this repo's CI does not
+        // record on Windows. On Linux and Windows the recording path never
+        // reads the stream format, so yuv420 cannot change it.
+        if (Platform.isMacOS) {
+          await plugin.startVideoRecording(cameraId);
+          await Future<void>.delayed(const Duration(seconds: 2));
+          final video = await plugin.stopVideoRecording(cameraId);
+          final videoLength = await video.length();
+          // ignore: avoid_print
+          print('[yuv420-test] ${range.name} range: video $videoLength bytes');
+          expect(videoLength, greaterThan(1000));
+        }
       } finally {
         await plugin.dispose(cameraId);
       }

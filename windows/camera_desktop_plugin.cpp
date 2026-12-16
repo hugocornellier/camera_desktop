@@ -426,7 +426,16 @@ void CameraDesktopPlugin::HandleInitialize(
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
   auto camera = FindCamera(args, result.get());
   if (!camera) return;
-  camera->Initialize(std::move(result));
+  auto string_arg = [&args](const char* key) -> const char* {
+    auto it = args.find(flutter::EncodableValue(key));
+    if (it == args.end()) return nullptr;
+    const auto* value = std::get_if<std::string>(&it->second);
+    return value ? value->c_str() : nullptr;
+  };
+  camera->Initialize(std::move(result),
+                     pixel_utils::SelectStreamFormat(
+                         string_arg("imageFormatGroup"),
+                         string_arg("yuv420Range")));
 }
 
 void CameraDesktopPlugin::HandleTakePicture(
