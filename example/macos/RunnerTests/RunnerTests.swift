@@ -108,6 +108,9 @@ class RunnerTests: XCTestCase {
 /// Synthetic CVPixelBuffers for the NV12 tests: no camera needed.
 enum TestPixelBuffers {
   static let nv12 = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+  static let nv12FullRange = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+  /// Both NV12 ranges: video ('420v', the default) and full ('420f').
+  static let nv12Formats = [nv12, nv12FullRange]
 
   /// A pixel buffer of `format`. `alignment` pads rows (0 = CoreVideo's
   /// default); `ioSurface` backs it with an IOSurface like camera frames,
@@ -167,7 +170,8 @@ enum TestPixelBuffers {
     }
   }
 
-  /// Tags an NV12 buffer as BT.601 video range, as AVFoundation tags frames.
+  /// Tags an NV12 buffer as BT.601, as AVFoundation tags frames (the range
+  /// comes from the pixel format).
   static func tagBT601(_ pb: CVPixelBuffer) {
     CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey,
                           kCVImageBufferYCbCrMatrix_ITU_R_601_4, .shouldPropagate)
@@ -197,12 +201,34 @@ enum TestPixelBuffers {
     return Array(UnsafeRawBufferPointer(start: base, count: count))
   }
 
-  /// BT.601 video range Y, Cb, Cr of an RGB colour.
-  static func ycbcr601(r: Double, g: Double, b: Double) -> (UInt8, UInt8, UInt8) {
-    let y = 16 + (65.738 * r + 129.057 * g + 25.064 * b) / 256
-    let cb = 128 + (-37.945 * r - 74.494 * g + 112.439 * b) / 256
-    let cr = 128 + (112.439 * r - 94.154 * g - 18.285 * b) / 256
+  /// BT.601 Y, Cb, Cr of an RGB colour, in video range (Y 16-235, the
+  /// default) or full range (Y 0-255).
+  static func ycbcr601(r: Double, g: Double, b: Double,
+                       fullRange: Bool = false) -> (UInt8, UInt8, UInt8) {
+    let y: Double, cb: Double, cr: Double
+    if fullRange {
+      y = 0.299 * r + 0.587 * g + 0.114 * b
+      cb = 128 + (-0.168736 * r - 0.331264 * g + 0.5 * b)
+      cr = 128 + (0.5 * r - 0.418688 * g - 0.081312 * b)
+    } else {
+      y = 16 + (65.738 * r + 129.057 * g + 25.064 * b) / 256
+      cb = 128 + (-37.945 * r - 74.494 * g + 112.439 * b) / 256
+      cr = 128 + (112.439 * r - 94.154 * g - 18.285 * b) / 256
+    }
     return (UInt8(y.rounded()), UInt8(cb.rounded()), UInt8(cr.rounded()))
+  }
+
+  /// Fills an NV12 buffer of either range with one RGB colour, tagged BT.601.
+  static func fillNV12(_ pb: CVPixelBuffer, colour: (Double, Double, Double)) {
+    let fullRange = CVPixelBufferGetPixelFormatType(pb) == nv12FullRange
+    let (y, cb, cr) = ycbcr601(r: colour.0, g: colour.1, b: colour.2, fullRange: fullRange)
+    fillNV12(pb, y: y, cb: cb, cr: cr)
+    tagBT601(pb)
+  }
+
+  /// '420v' or '420f', for test labels.
+  static func name(_ format: OSType) -> String {
+    format == nv12FullRange ? "420f" : format == nv12 ? "420v" : "\(format)"
   }
 
   /// A video sample buffer holding `pb` at frame `index` of a 30 fps stream.
@@ -442,7 +468,7 @@ class ImageStreamFFINV12Tests: XCTestCase {
 }
 
 /// takePicture with yuv420 capture: CameraSession keeps the latest NV12 frame
-/// and PhotoHandler encodes it.
+/// (video or full range) and PhotoHandler encodes it.
 class PhotoHandlerNV12Tests: XCTestCase {
 
   /// (r, g, b) test colours, away from the gamut edges.
@@ -466,52 +492,77 @@ class PhotoHandlerNV12Tests: XCTestCase {
   }
 
   func testNV12PictureIsAJpegOfTheRightSizeAndColour() throws {
-    for (w, h) in [(64, 48), (33, 17), (640, 480), (1280, 720)] {
-      for colour in colours {
-        let label = "\(w)x\(h) colour \(colour)"
-        let pb = try XCTUnwrap(TestPixelBuffers.make(
-          width: w, height: h, format: TestPixelBuffers.nv12, ioSurface: true), label)
-        let (y, cb, cr) = TestPixelBuffers.ycbcr601(r: colour.0, g: colour.1, b: colour.2)
-        TestPixelBuffers.fillNV12(pb, y: y, cb: cb, cr: cr)
-        TestPixelBuffers.tagBT601(pb)
+    for format in TestPixelBuffers.nv12Formats {
+      for (w, h) in [(64, 48), (33, 17), (640, 480), (1280, 720)] {
+        for colour in colours {
+          let label = "\(TestPixelBuffers.name(format)) \(w)x\(h) colour \(colour)"
+          let pb = try XCTUnwrap(TestPixelBuffers.make(
+            width: w, height: h, format: format, ioSurface: true), label)
+          TestPixelBuffers.fillNV12(pb, colour: colour)
 
-        let path = NSTemporaryDirectory() + "camera_desktop_nv12_test_\(w)x\(h).jpg"
-        defer { try? FileManager.default.removeItem(atPath: path) }
-        XCTAssertTrue(PhotoHandler.takePicture(from: pb, outputPath: path), label)
-        let data = try Data(contentsOf: URL(fileURLWithPath: path))
-        XCTAssertEqual(Array(data.prefix(2)), [0xFF, 0xD8], "JPEG SOI, \(label)")
-        let image = try decode(path)
-        XCTAssertEqual(image.width, w, label)
-        XCTAssertEqual(image.height, h, label)
-        assertClose(TestPixelBuffers.centrePixel(image), colour, tolerance: 30, label)
+          let path = NSTemporaryDirectory() + "camera_desktop_nv12_test_\(w)x\(h).jpg"
+          defer { try? FileManager.default.removeItem(atPath: path) }
+          XCTAssertTrue(PhotoHandler.takePicture(from: pb, outputPath: path), label)
+          let data = try Data(contentsOf: URL(fileURLWithPath: path))
+          XCTAssertEqual(Array(data.prefix(2)), [0xFF, 0xD8], "JPEG SOI, \(label)")
+          let image = try decode(path)
+          XCTAssertEqual(image.width, w, label)
+          XCTAssertEqual(image.height, h, label)
+          assertClose(TestPixelBuffers.centrePixel(image), colour, tolerance: 30, label)
+        }
       }
     }
   }
 
   func testNV12AndBGRAPicturesOfTheSameColourMatch() throws {
-    for colour in colours {
-      let label = "colour \(colour)"
-      let nv12 = try XCTUnwrap(TestPixelBuffers.make(
-        width: 64, height: 48, format: TestPixelBuffers.nv12, ioSurface: true))
-      let (y, cb, cr) = TestPixelBuffers.ycbcr601(r: colour.0, g: colour.1, b: colour.2)
-      TestPixelBuffers.fillNV12(nv12, y: y, cb: cb, cr: cr)
-      TestPixelBuffers.tagBT601(nv12)
-      let bgra = try XCTUnwrap(TestPixelBuffers.make(
-        width: 64, height: 48, format: kCVPixelFormatType_32BGRA, ioSurface: true))
-      TestPixelBuffers.fillBGRA(bgra, r: UInt8(colour.0), g: UInt8(colour.1), b: UInt8(colour.2))
+    for format in TestPixelBuffers.nv12Formats {
+      for colour in colours {
+        let label = "\(TestPixelBuffers.name(format)) colour \(colour)"
+        let nv12 = try XCTUnwrap(TestPixelBuffers.make(
+          width: 64, height: 48, format: format, ioSurface: true))
+        TestPixelBuffers.fillNV12(nv12, colour: colour)
+        let bgra = try XCTUnwrap(TestPixelBuffers.make(
+          width: 64, height: 48, format: kCVPixelFormatType_32BGRA, ioSurface: true))
+        TestPixelBuffers.fillBGRA(bgra, r: UInt8(colour.0), g: UInt8(colour.1), b: UInt8(colour.2))
 
-      let nv12Path = NSTemporaryDirectory() + "camera_desktop_nv12_cmp.jpg"
-      let bgraPath = NSTemporaryDirectory() + "camera_desktop_bgra_cmp.jpg"
-      defer {
-        try? FileManager.default.removeItem(atPath: nv12Path)
-        try? FileManager.default.removeItem(atPath: bgraPath)
+        let nv12Path = NSTemporaryDirectory() + "camera_desktop_nv12_cmp.jpg"
+        let bgraPath = NSTemporaryDirectory() + "camera_desktop_bgra_cmp.jpg"
+        defer {
+          try? FileManager.default.removeItem(atPath: nv12Path)
+          try? FileManager.default.removeItem(atPath: bgraPath)
+        }
+        XCTAssertTrue(PhotoHandler.takePicture(from: nv12, outputPath: nv12Path), label)
+        XCTAssertTrue(PhotoHandler.takePicture(from: bgra, outputPath: bgraPath), label)
+        let a = try XCTUnwrap(TestPixelBuffers.centrePixel(try decode(nv12Path)), label)
+        let b = try XCTUnwrap(TestPixelBuffers.centrePixel(try decode(bgraPath)), label)
+        assertClose(a, (Double(b.0), Double(b.1), Double(b.2)), tolerance: 24,
+                    "NV12 vs BGRA, \(label)")
       }
-      XCTAssertTrue(PhotoHandler.takePicture(from: nv12, outputPath: nv12Path), label)
-      XCTAssertTrue(PhotoHandler.takePicture(from: bgra, outputPath: bgraPath), label)
-      let a = try XCTUnwrap(TestPixelBuffers.centrePixel(try decode(nv12Path)), label)
-      let b = try XCTUnwrap(TestPixelBuffers.centrePixel(try decode(bgraPath)), label)
-      assertClose(a, (Double(b.0), Double(b.1), Double(b.2)), tolerance: 24,
-                  "NV12 vs BGRA, \(label)")
+    }
+  }
+
+  /// A full range picture matches the video range picture of the same colour
+  /// closely. Decoding one range as the other moves dark and bright tones by
+  /// 13 or more levels, which the BGRA comparison's tolerance would miss.
+  func testFullAndVideoRangePicturesOfTheSameColourMatch() throws {
+    let greys: [(Double, Double, Double)] = [(20, 20, 20), (40, 40, 40), (216, 216, 216),
+                                             (235, 235, 235)]
+    for colour in colours + greys {
+      let label = "colour \(colour)"
+      var pixels: [(Int, Int, Int)] = []
+      for format in TestPixelBuffers.nv12Formats {
+        let pb = try XCTUnwrap(TestPixelBuffers.make(
+          width: 64, height: 48, format: format, ioSurface: true), label)
+        TestPixelBuffers.fillNV12(pb, colour: colour)
+        let path = NSTemporaryDirectory()
+          + "camera_desktop_\(TestPixelBuffers.name(format))_range_cmp.jpg"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        XCTAssertTrue(PhotoHandler.takePicture(from: pb, outputPath: path), label)
+        pixels.append(try XCTUnwrap(TestPixelBuffers.centrePixel(try decode(path)), label))
+      }
+      let video = pixels[0]
+      assertClose(pixels[1], (Double(video.0), Double(video.1), Double(video.2)),
+                  tolerance: 4, "420f vs 420v, \(label)")
     }
   }
 }
@@ -529,10 +580,8 @@ class RecordHandlerNV12Tests: XCTestCase {
     for i in 0..<frames {
       let pb = try XCTUnwrap(TestPixelBuffers.make(
         width: width, height: height, format: format, ioSurface: true))
-      if format == TestPixelBuffers.nv12 {
-        let (y, cb, cr) = TestPixelBuffers.ycbcr601(r: colour.0, g: colour.1, b: colour.2)
-        TestPixelBuffers.fillNV12(pb, y: y, cb: cb, cr: cr)
-        TestPixelBuffers.tagBT601(pb)
+      if TestPixelBuffers.nv12Formats.contains(format) {
+        TestPixelBuffers.fillNV12(pb, colour: colour)
       } else {
         TestPixelBuffers.fillBGRA(pb, r: UInt8(colour.0), g: UInt8(colour.1), b: UInt8(colour.2))
       }
@@ -596,6 +645,14 @@ class RecordHandlerNV12Tests: XCTestCase {
     try checkMovie(format: TestPixelBuffers.nv12, width: 1280, height: 720)
   }
 
+  func testNV12FullRangeRecording640x480() throws {
+    try checkMovie(format: TestPixelBuffers.nv12FullRange, width: 640, height: 480)
+  }
+
+  func testNV12FullRangeRecording1280x720() throws {
+    try checkMovie(format: TestPixelBuffers.nv12FullRange, width: 1280, height: 720)
+  }
+
   func testBGRARecording640x480() throws {
     try checkMovie(format: kCVPixelFormatType_32BGRA, width: 640, height: 480)
   }
@@ -652,32 +709,36 @@ class MethodChannelFallbackNV12Tests: XCTestCase {
   }
 
   func testNV12FrameSendsFormatCodeAndTwoPlanes() throws {
-    for (w, h, alignment) in [(5, 4, 0), (33, 17, 64), (640, 480, 0)] {
-      let label = "\(w)x\(h) align \(alignment)"
-      let pb = try XCTUnwrap(TestPixelBuffers.make(
-        width: w, height: h, format: TestPixelBuffers.nv12, alignment: alignment), label)
-      TestPixelBuffers.fillPattern(pb)
-      let call = try sendThroughFallback(pb)
-      XCTAssertEqual(call.method, "imageStreamFrame", label)
-      let args = try XCTUnwrap(call.arguments as? [String: Any], label)
-      XCTAssertEqual(args["cameraId"] as? Int, 9, label)
-      XCTAssertEqual(args["width"] as? Int, w, label)
-      XCTAssertEqual(args["height"] as? Int, h, label)
-      XCTAssertEqual(args["formatCode"] as? Int, 875704438, label)
-      XCTAssertNil(args["bytes"], label)
-      let planes = try XCTUnwrap(args["planes"] as? [[String: Any]], label)
-      XCTAssertEqual(planes.count, 2, label)
-      let planeSizes = [(w, h), ((w + 1) / 2, (h + 1) / 2)]
-      for i in 0..<2 {
-        let (pw, ph) = planeSizes[i]
-        let plane = planes[i]
-        XCTAssertEqual(plane["width"] as? Int, pw, "plane \(i), \(label)")
-        XCTAssertEqual(plane["height"] as? Int, ph, "plane \(i), \(label)")
-        XCTAssertEqual(plane["bytesPerRow"] as? Int,
-                       CVPixelBufferGetBytesPerRowOfPlane(pb, i), "plane \(i), \(label)")
-        let bytes = try XCTUnwrap(plane["bytes"] as? FlutterStandardTypedData, label)
-        XCTAssertEqual(Array(bytes.data), TestPixelBuffers.bytes(pb, i),
-                       "plane \(i) byte for byte, \(label)")
+    // Full range frames carry their own format code (875704422, '420f').
+    for (format, code) in [(TestPixelBuffers.nv12, 875704438),
+                           (TestPixelBuffers.nv12FullRange, 875704422)] {
+      for (w, h, alignment) in [(5, 4, 0), (33, 17, 64), (640, 480, 0)] {
+        let label = "\(TestPixelBuffers.name(format)) \(w)x\(h) align \(alignment)"
+        let pb = try XCTUnwrap(TestPixelBuffers.make(
+          width: w, height: h, format: format, alignment: alignment), label)
+        TestPixelBuffers.fillPattern(pb)
+        let call = try sendThroughFallback(pb)
+        XCTAssertEqual(call.method, "imageStreamFrame", label)
+        let args = try XCTUnwrap(call.arguments as? [String: Any], label)
+        XCTAssertEqual(args["cameraId"] as? Int, 9, label)
+        XCTAssertEqual(args["width"] as? Int, w, label)
+        XCTAssertEqual(args["height"] as? Int, h, label)
+        XCTAssertEqual(args["formatCode"] as? Int, code, label)
+        XCTAssertNil(args["bytes"], label)
+        let planes = try XCTUnwrap(args["planes"] as? [[String: Any]], label)
+        XCTAssertEqual(planes.count, 2, label)
+        let planeSizes = [(w, h), ((w + 1) / 2, (h + 1) / 2)]
+        for i in 0..<2 {
+          let (pw, ph) = planeSizes[i]
+          let plane = planes[i]
+          XCTAssertEqual(plane["width"] as? Int, pw, "plane \(i), \(label)")
+          XCTAssertEqual(plane["height"] as? Int, ph, "plane \(i), \(label)")
+          XCTAssertEqual(plane["bytesPerRow"] as? Int,
+                         CVPixelBufferGetBytesPerRowOfPlane(pb, i), "plane \(i), \(label)")
+          let bytes = try XCTUnwrap(plane["bytes"] as? FlutterStandardTypedData, label)
+          XCTAssertEqual(Array(bytes.data), TestPixelBuffers.bytes(pb, i),
+                         "plane \(i) byte for byte, \(label)")
+        }
       }
     }
   }
@@ -699,21 +760,24 @@ class MethodChannelFallbackNV12Tests: XCTestCase {
 }
 
 /// The preview: CameraTexture hands NV12 buffers to Flutter's macOS engine,
-/// whose FlutterExternalTexture accepts 420v and maps plane 0 as R8Unorm and
+/// whose FlutterExternalTexture accepts 420v and 420f (as BT.601 limited and
+/// full range) and maps plane 0 as R8Unorm and
 /// plane 1 as RG8Unorm through a CVMetalTextureCache
 /// (engine/src/flutter/shell/platform/darwin/macos/framework/Source/
 /// FlutterExternalTexture.mm). This repeats those calls.
 class CameraTextureNV12Tests: XCTestCase {
 
   func testCopyPixelBufferReturnsTheNV12FrameUnchanged() throws {
-    let texture = CameraTexture()
-    XCTAssertNil(texture.copyPixelBuffer())
-    let pb = try XCTUnwrap(TestPixelBuffers.make(
-      width: 64, height: 48, format: TestPixelBuffers.nv12, ioSurface: true))
-    texture.update(buffer: pb)
-    let copied = try XCTUnwrap(texture.copyPixelBuffer()).takeRetainedValue()
-    XCTAssertTrue(copied === pb)
-    XCTAssertEqual(CVPixelBufferGetPixelFormatType(copied), TestPixelBuffers.nv12)
+    for format in TestPixelBuffers.nv12Formats {
+      let texture = CameraTexture()
+      XCTAssertNil(texture.copyPixelBuffer())
+      let pb = try XCTUnwrap(TestPixelBuffers.make(
+        width: 64, height: 48, format: format, ioSurface: true))
+      texture.update(buffer: pb)
+      let copied = try XCTUnwrap(texture.copyPixelBuffer()).takeRetainedValue()
+      XCTAssertTrue(copied === pb)
+      XCTAssertEqual(CVPixelBufferGetPixelFormatType(copied), format)
+    }
   }
 
   func testNV12FramesMapToMetalTexturesLikeFlutterExternalTexture() throws {
@@ -726,38 +790,40 @@ class CameraTextureNV12Tests: XCTestCase {
     let cache = try XCTUnwrap(cacheOut)
     let queue = try XCTUnwrap(device.makeCommandQueue())
 
-    for (w, h) in [(64, 48), (33, 17), (640, 480), (1920, 1080)] {
-      let label = "\(w)x\(h)"
-      let pb = try XCTUnwrap(TestPixelBuffers.make(
-        width: w, height: h, format: TestPixelBuffers.nv12, ioSurface: true), label)
-      TestPixelBuffers.fillNV12(pb, y: 81, cb: 90, cr: 240)
-      let texture = CameraTexture()
-      texture.update(buffer: pb)
-      let frame = try XCTUnwrap(texture.copyPixelBuffer(), label).takeRetainedValue()
+      for format in TestPixelBuffers.nv12Formats {
+      for (w, h) in [(64, 48), (33, 17), (640, 480), (1920, 1080)] {
+        let label = "\(TestPixelBuffers.name(format)) \(w)x\(h)"
+        let pb = try XCTUnwrap(TestPixelBuffers.make(
+          width: w, height: h, format: format, ioSurface: true), label)
+        TestPixelBuffers.fillNV12(pb, y: 81, cb: 90, cr: 240)
+        let texture = CameraTexture()
+        texture.update(buffer: pb)
+        let frame = try XCTUnwrap(texture.copyPixelBuffer(), label).takeRetainedValue()
 
-      for (plane, format, value) in [(0, MTLPixelFormat.r8Unorm, [UInt8(81)]),
-                                     (1, MTLPixelFormat.rg8Unorm, [UInt8(90), UInt8(240)])] {
-        let pw = CVPixelBufferGetWidthOfPlane(frame, plane)
-        let ph = CVPixelBufferGetHeightOfPlane(frame, plane)
-        var cvTexture: CVMetalTexture?
-        XCTAssertEqual(CVMetalTextureCacheCreateTextureFromImage(
-          kCFAllocatorDefault, cache, frame, nil, format, pw, ph, plane, &cvTexture),
-          kCVReturnSuccess, "plane \(plane), \(label)")
-        let mtl = try XCTUnwrap(CVMetalTextureGetTexture(try XCTUnwrap(cvTexture)),
-                                "plane \(plane), \(label)")
-        XCTAssertEqual(mtl.width, plane == 0 ? w : (w + 1) / 2, label)
-        XCTAssertEqual(mtl.height, plane == 0 ? h : (h + 1) / 2, label)
-        XCTAssertEqual(mtl.pixelFormat, format, label)
-        // Read the texture back on the GPU, the way the engine samples it.
-        let texels = try gpuReadback(mtl, device: device, queue: queue,
-                                     bytesPerTexel: value.count)
-        var bad = 0
-        for t in stride(from: 0, to: texels.count, by: value.count)
-          where Array(texels[t..<t + value.count]) != value { bad += 1 }
-        XCTAssertEqual(bad, 0, "plane \(plane) texels not \(value) (first \(Array(texels.prefix(4)))), "
-                       + "\(label), \(device.name)")
+        for (plane, format, value) in [(0, MTLPixelFormat.r8Unorm, [UInt8(81)]),
+                                       (1, MTLPixelFormat.rg8Unorm, [UInt8(90), UInt8(240)])] {
+          let pw = CVPixelBufferGetWidthOfPlane(frame, plane)
+          let ph = CVPixelBufferGetHeightOfPlane(frame, plane)
+          var cvTexture: CVMetalTexture?
+          XCTAssertEqual(CVMetalTextureCacheCreateTextureFromImage(
+            kCFAllocatorDefault, cache, frame, nil, format, pw, ph, plane, &cvTexture),
+            kCVReturnSuccess, "plane \(plane), \(label)")
+          let mtl = try XCTUnwrap(CVMetalTextureGetTexture(try XCTUnwrap(cvTexture)),
+                                  "plane \(plane), \(label)")
+          XCTAssertEqual(mtl.width, plane == 0 ? w : (w + 1) / 2, label)
+          XCTAssertEqual(mtl.height, plane == 0 ? h : (h + 1) / 2, label)
+          XCTAssertEqual(mtl.pixelFormat, format, label)
+          // Read the texture back on the GPU, the way the engine samples it.
+          let texels = try gpuReadback(mtl, device: device, queue: queue,
+                                       bytesPerTexel: value.count)
+          var bad = 0
+          for t in stride(from: 0, to: texels.count, by: value.count)
+            where Array(texels[t..<t + value.count]) != value { bad += 1 }
+          XCTAssertEqual(bad, 0, "plane \(plane) texels not \(value) (first \(Array(texels.prefix(4)))), "
+                         + "\(label), \(device.name)")
+        }
       }
-    }
+      }
   }
 
   /// Every texel of `texture`, copied out with a blit (row padding dropped).
