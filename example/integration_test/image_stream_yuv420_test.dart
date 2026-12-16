@@ -134,40 +134,47 @@ void main() {
     }, timeout: const Timeout(Duration(seconds: 90)));
   }
 
-  testWidgets('photos and recordings work with yuv420 capture', (
-    WidgetTester tester,
-  ) async {
-    final plugin = CameraPlatform.instance as CameraDesktopPlugin;
-    final cameras = await plugin.availableCameras();
-    if (cameras.isEmpty) {
-      markTestSkipped('No camera available on this machine.');
-      return;
-    }
-    final cameraId = await plugin.createCameraWithSettings(
-      cameras.first,
-      const MediaSettings(resolutionPreset: ResolutionPreset.low),
-    );
-    try {
-      await plugin.initializeCamera(
-        cameraId,
-        imageFormatGroup: ImageFormatGroup.yuv420,
+  for (final range in CameraDesktopYuvRange.values) {
+    testWidgets('photos and recordings work with yuv420 capture '
+        '(${range.name} range)', (WidgetTester tester) async {
+      final plugin = CameraPlatform.instance as CameraDesktopPlugin;
+      final cameras = await plugin.availableCameras();
+      if (cameras.isEmpty) {
+        markTestSkipped('No camera available on this machine.');
+        return;
+      }
+      plugin.setCameraSettings(
+        cameras.first,
+        CameraDesktopSettings(yuv420Range: range),
       );
-
-      final photo = await plugin.takePicture(cameraId);
-      final jpeg = await photo.readAsBytes();
-      expect(jpeg.take(2), [0xFF, 0xD8], reason: 'JPEG start-of-image');
-
-      await plugin.startVideoRecording(cameraId);
-      await Future<void>.delayed(const Duration(seconds: 2));
-      final video = await plugin.stopVideoRecording(cameraId);
-      final videoLength = await video.length();
-      // ignore: avoid_print
-      print(
-        '[yuv420-test] photo ${jpeg.length} bytes, video $videoLength bytes',
+      addTearDown(() => plugin.setCameraSettings(cameras.first, null));
+      final cameraId = await plugin.createCameraWithSettings(
+        cameras.first,
+        const MediaSettings(resolutionPreset: ResolutionPreset.low),
       );
-      expect(videoLength, greaterThan(1000));
-    } finally {
-      await plugin.dispose(cameraId);
-    }
-  }, timeout: const Timeout(Duration(seconds: 90)));
+      try {
+        await plugin.initializeCamera(
+          cameraId,
+          imageFormatGroup: ImageFormatGroup.yuv420,
+        );
+
+        final photo = await plugin.takePicture(cameraId);
+        final jpeg = await photo.readAsBytes();
+        expect(jpeg.take(2), [0xFF, 0xD8], reason: 'JPEG start-of-image');
+
+        await plugin.startVideoRecording(cameraId);
+        await Future<void>.delayed(const Duration(seconds: 2));
+        final video = await plugin.stopVideoRecording(cameraId);
+        final videoLength = await video.length();
+        // ignore: avoid_print
+        print(
+          '[yuv420-test] ${range.name} range: photo ${jpeg.length} bytes, '
+          'video $videoLength bytes',
+        );
+        expect(videoLength, greaterThan(1000));
+      } finally {
+        await plugin.dispose(cameraId);
+      }
+    }, timeout: const Timeout(Duration(seconds: 90)));
+  }
 }
