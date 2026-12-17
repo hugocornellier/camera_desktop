@@ -29,17 +29,19 @@ runs:
 
     - name: Download and verify media_kit archives
       shell: bash
+      # Not PLATFORM: Windows env names ignore case, and ilammy/msvc-dev-cmd
+      # exports Platform=x64, which would replace it.
       env:
-        PLATFORM: ${{ inputs.platform }}
-        DEST: ${{ inputs.dest }}
+        MEDIA_KIT_PLATFORM: ${{ inputs.platform }}
+        MEDIA_KIT_DEST: ${{ inputs.dest }}
       run: |
         set -eo pipefail
         cd example
         flutter pub get
         if [ "$RUNNER_OS" = Windows ]; then py=python; else py=python3; fi
-        set -- "$PLATFORM"
-        if [ "$PLATFORM" != macos ]; then
+        set -- "$MEDIA_KIT_PLATFORM"
+        if [ "$MEDIA_KIT_PLATFORM" != macos ]; then
           set -- "$@" --cache "$RUNNER_TEMP/media-kit-archives"
-          for d in $DEST; do set -- "$@" --dest "$d"; done
+          for d in $MEDIA_KIT_DEST; do set -- "$@" --dest "$d"; done
         fi
         "$py" "$GITHUB_WORKSPACE/ci/prefetch_media_kit.py" "$@"
