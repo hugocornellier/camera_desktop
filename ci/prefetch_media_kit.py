@@ -4,10 +4,14 @@ retries and checksum checks, before the Flutter build runs.
 
 Why: media_kit_libs_windows_video (libmpv, ANGLE) and media_kit_libs_linux
 (mimalloc) download archives from GitHub releases with a single CMake
-file(DOWNLOAD) at configure time, and media_kit_libs_macos_video does the same
-with one curl in a Makefile that its podspec runs. None of them retries, so one
-truncated download fails the whole job ("Integrity check failed, please try to
-re-build project again.").
+file(DOWNLOAD) at configure time. On macOS, during `pod install`,
+media_kit_libs_macos_video's podspec runs a Makefile that downloads the libmpv
+xcframeworks with one curl, and media_kit_video's podspec runs
+`make -C ../common/darwin` to download the mpv tarball for the libmpv headers
+the same way (no -f, no retry, and the podspec ignores make's exit code, so a
+bad download only shows up later as a compile error). None of them retries,
+so one truncated download fails the whole job ("Integrity check failed,
+please try to re-build project again.").
 
 Windows and Linux: the URL, MD5 and file name of every download_and_verify()
 call are read from the package's CMakeLists.txt in the pub cache (so a
@@ -16,10 +20,15 @@ into a cache folder, its MD5 is checked, and it is copied into the CMake build
 folder. media_kit's CMake then finds an archive with the right MD5 and skips
 its own download.
 
-macOS: the package's own Makefile (download, SHA-256 check, extract) is run
-with retries before the build. Its download rule deletes any partial file
-first, so a retry starts clean, and once it succeeds the podspec's own `make`
+macOS: every `system("...")` command in a media_kit package's macOS podspec
+(a `make` call: download, SHA-256 check, extract) is run with retries, in the
+podspec's folder, before the build. The Makefiles delete any partial download
+first, so a retry starts clean, and once one succeeds the podspec's own `make`
 has nothing left to do.
+
+The macOS part follows hugocornellier/agelapse's tool/prefetch_media_kit.py
+(PR #84), which generalised this script's first macOS version (only the
+media_kit_libs_* Makefiles) to the podspec commands.
 
 Usage, from the Flutter app folder after `flutter pub get`:
   prefetch_media_kit.py windows --cache DIR --dest build/windows/x64
@@ -168,22 +177,42 @@ def prefetch_cmake(platform: str, app: pathlib.Path, cache: pathlib.Path,
     log(f"{covered} archive(s) ready for {platform}")
 
 
-def prefetch_macos(app: pathlib.Path) -> None:
+SYSTEM_RE = re.compile(r'\bsystem\(\s*"((?:[^"\\]|\\.)*)"\s*\)')
+
+
+def podspec_commands(podspec: pathlib.Path) -> list[str]:
+    """Returns the shell command of every system("...") call in a podspec."""
+    text = podspec.read_text(encoding="utf-8")
+    commands = []
+    for raw in SYSTEM_RE.findall(text):
+        if "#{" in raw:
+            fail(f"{podspec}: cannot run an interpolated command: {raw}; "
+                 "update ci/prefetch_media_kit.py")
+        commands.append(re.sub(r"\\(.)", r"\1", raw))
+    if "system(" in text and not commands:
+        fail(f"{podspec} calls system() but no command was recognised; "
+             "update ci/prefetch_media_kit.py")
+    return commands
+
+
+def prefetch_darwin(platform: str, app: pathlib.Path) -> None:
     covered = 0
     for name, root in sorted(packages(app).items()):
-        makefile = root / "macos" / "Makefile"
-        if not name.startswith("media_kit_libs_") or not makefile.is_file():
+        if not name.startswith("media_kit"):
             continue
-        log(f"{name}: running its Makefile")
-        for attempt in range(1, ATTEMPTS + 1):
-            log(f"  attempt {attempt}/{ATTEMPTS}: make -C {makefile.parent}")
-            if subprocess.run(["make", "-C", str(makefile.parent)]).returncode == 0:
-                break
-            if attempt == ATTEMPTS:
-                fail(f"make for {name} failed {ATTEMPTS} times")
-            time.sleep(5 * attempt)
-        covered += 1
-    log(f"{covered} package(s) ready for macos")
+        for podspec in sorted((root / platform).glob("*.podspec")):
+            for command in podspec_commands(podspec):
+                log(f"{name}: {command} (in {podspec.parent})")
+                for attempt in range(1, ATTEMPTS + 1):
+                    log(f"  attempt {attempt}/{ATTEMPTS}")
+                    if subprocess.run(["/bin/sh", "-c", command],
+                                      cwd=podspec.parent).returncode == 0:
+                        break
+                    if attempt == ATTEMPTS:
+                        fail(f"{command!r} for {name} failed {ATTEMPTS} times")
+                    time.sleep(5 * attempt)
+                covered += 1
+    log(f"{covered} podspec command(s) done for {platform}")
 
 
 def main() -> None:
@@ -196,7 +225,7 @@ def main() -> None:
     args = parser.parse_args()
     app = pathlib.Path(args.app).resolve()
     if args.platform == "macos":
-        prefetch_macos(app)
+        prefetch_darwin(args.platform, app)
         return
     if not args.cache or not args.dest:
         parser.error("windows and linux need --cache and --dest")
