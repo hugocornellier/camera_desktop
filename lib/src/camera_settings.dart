@@ -16,7 +16,10 @@ enum CameraDesktopYuvRange {
 class CameraDesktopSettings {
   /// Creates camera settings; every setting defaults to the `camera`
   /// behaviour.
-  const CameraDesktopSettings({this.yuv420Range = CameraDesktopYuvRange.video});
+  const CameraDesktopSettings({
+    this.yuv420Range = CameraDesktopYuvRange.video,
+    this.fixedFrameRate = false,
+  });
 
   /// The luma range of `ImageFormatGroup.yuv420` image stream frames (how
   /// frames are delivered, not how the camera captures them).
@@ -27,14 +30,31 @@ class CameraDesktopSettings {
   /// Windows.
   final CameraDesktopYuvRange yuv420Range;
 
-  @override
-  bool operator ==(Object other) =>
-      other is CameraDesktopSettings && other.yuv420Range == yuv420Range;
+  /// Holds the camera's frame rate in dim light. Off by default.
+  ///
+  /// By default a camera may slow down in dim light (for example from 30 to
+  /// 15 fps) so that auto exposure can expose each frame for longer. With
+  /// [fixedFrameRate] it keeps its rate (`MediaSettings.fps`, else the
+  /// format's) and frames get darker instead, which suits motion analysis and
+  /// constant frame rate recording.
+  ///
+  /// Not every camera or platform can do this: after initializing, check
+  /// [CameraDesktopPlugin.isFrameRateFixed]. On macOS it holds cameras whose
+  /// exposure AVFoundation controls (built-in cameras and Continuity Camera),
+  /// but not an external USB camera's own auto exposure.
+  final bool fixedFrameRate;
 
   @override
-  int get hashCode => yuv420Range.hashCode;
+  bool operator ==(Object other) =>
+      other is CameraDesktopSettings &&
+      other.yuv420Range == yuv420Range &&
+      other.fixedFrameRate == fixedFrameRate;
+
+  @override
+  int get hashCode => Object.hash(yuv420Range, fixedFrameRate);
 
   @override
   String toString() =>
-      'CameraDesktopSettings(yuv420Range: ${yuv420Range.name})';
+      'CameraDesktopSettings(yuv420Range: ${yuv420Range.name}, '
+      'fixedFrameRate: $fixedFrameRate)';
 }

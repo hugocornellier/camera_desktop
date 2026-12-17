@@ -902,3 +902,35 @@ class FrameRateSelectionTests: XCTestCase {
     XCTAssertNil(CameraSession.supportedFrameRate(30, in: []))
   }
 }
+
+/// CameraDesktopSettings.fixedFrameRate: whether a camera is reported as
+/// holding its rate (CameraSession.holdsFrameRate).
+class FixedFrameRateTests: XCTestCase {
+  let thirtyFps = CMTime(value: 1, timescale: 30)
+  let fifteenFps = CMTime(value: 1, timescale: 15)
+
+  func testEqualLimitsHoldTheRate() {
+    XCTAssertTrue(CameraSession.holdsFrameRate(
+      isExternal: false, minFrameDuration: thirtyFps, maxFrameDuration: thirtyFps))
+    // The same duration with another timescale (as cameras report rates).
+    XCTAssertTrue(CameraSession.holdsFrameRate(
+      isExternal: false, minFrameDuration: thirtyFps,
+      maxFrameDuration: CMTime(value: 1000, timescale: 30000)))
+  }
+
+  func testARangeDoesNotHoldTheRate() {
+    XCTAssertFalse(CameraSession.holdsFrameRate(
+      isExternal: false, minFrameDuration: thirtyFps, maxFrameDuration: fifteenFps))
+  }
+
+  /// A USB camera's own auto exposure can still slow it down.
+  func testExternalCamerasAreNotReportedAsHeld() {
+    XCTAssertFalse(CameraSession.holdsFrameRate(
+      isExternal: true, minFrameDuration: thirtyFps, maxFrameDuration: thirtyFps))
+  }
+
+  func testInvalidDurationsAreNotHeld() {
+    XCTAssertFalse(CameraSession.holdsFrameRate(
+      isExternal: false, minFrameDuration: .invalid, maxFrameDuration: .invalid))
+  }
+}

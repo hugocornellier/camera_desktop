@@ -117,6 +117,28 @@ On Linux, the camera runs at a rate it supports and frames are dropped to
 match `fps` (30 when not passed, 5 to 60). Above the camera's rate the image
 stream gets no extra frames: asking 60 of a 30 fps camera still streams 30.
 
+##### Holding the rate in dim light
+
+To keep the rate in dim light, with frames getting darker instead, set
+`fixedFrameRate` for that camera before it is initialized (this also works with
+`CameraController`). It suits motion analysis and constant frame rate
+recording, and holds `fps`, or the format's rate when `fps` isn't passed:
+
+```dart
+final plugin = CameraPlatform.instance as CameraDesktopPlugin;
+plugin.setCameraSettings(
+  camera,
+  const CameraDesktopSettings(fixedFrameRate: true),
+);
+// After initializing:
+final held = plugin.isFrameRateFixed(cameraId); // controller.cameraId
+```
+
+`isFrameRateFixed` says whether the rate is really held: true for built-in
+cameras and Continuity Camera. An external USB camera is set the same way but
+reported as not held, because its own auto exposure can still slow it down,
+which macOS doesn't let apps control.
+
 ## Platform-Specific Setup
 
 ### Linux

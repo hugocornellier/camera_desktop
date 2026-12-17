@@ -1,3 +1,7 @@
+## 2.4.0
+
+* macOS: `CameraDesktopSettings(fixedFrameRate: true)` holds a camera's frame rate in dim light, where it would otherwise slow down to expose longer (for example from 30 to 15 fps); frames get darker instead. It holds `fps`, or the format's rate when `fps` isn't passed. `CameraDesktopPlugin.isFrameRateFixed(cameraId)` reports whether the rate is held: true for built-in cameras and Continuity Camera, false for external USB cameras, whose own auto exposure macOS can't control. Off by default, so existing apps are not affected.
+
 ## 2.3.0
 
 * Full range `yuv420` image streams on macOS, Linux and Windows (#15, #21, thanks @travishaagen). `CameraDesktopPlugin.setCameraSettings(camera, CameraDesktopSettings(yuv420Range: CameraDesktopYuvRange.full))` makes that camera stream full range bi-planar 4:2:0 frames (luma 0-255, `format.raw` `875704422`, `'420f'`, `kCVPixelFormatType_420YpCbCr8BiPlanarFullRange` on macOS) with the same layout. The preview, photos and recording work in both ranges. The default stays video range, as on iOS. Settings are per camera and apply when it is next initialized, so they also work with `CameraController`.

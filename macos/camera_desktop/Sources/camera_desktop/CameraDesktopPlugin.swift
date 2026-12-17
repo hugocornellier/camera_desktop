@@ -222,7 +222,9 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
         let pixelFormat = CameraSession.pixelFormat(
             forImageFormatGroup: args?["imageFormatGroup"] as? String,
             fullRange: args?["yuv420Range"] as? String == "full")
-        session.initialize(pixelFormat: pixelFormat, result: result)
+        session.initialize(pixelFormat: pixelFormat,
+                           fixedFrameRate: args?["fixedFrameRate"] as? Bool ?? false,
+                           result: result)
     }
 
     private func handleTakePicture(call: FlutterMethodCall, result: @escaping FlutterResult) {

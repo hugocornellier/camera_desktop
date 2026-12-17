@@ -95,6 +95,9 @@ class CameraDesktopPlugin extends CameraPlatform {
   /// fallback frames are `'420f'`, everyone else's `'420v'`.
   final Set<int> _fullRangeCameras = {};
 
+  /// Whether each initialized camera holds its frame rate.
+  final Map<int, bool> _frameRateFixed = {};
+
   /// Sets [camera]'s settings beyond the `camera` API (null: the defaults).
   /// They apply when the camera is next initialized, including by a
   /// `CameraController`, which creates and initializes a camera in one call.
@@ -115,6 +118,12 @@ class CameraDesktopPlugin extends CameraPlatform {
       _settings[camera.name] = settings;
     }
   }
+
+  /// Whether [cameraId] holds its frame rate in dim light, as asked with
+  /// [CameraDesktopSettings.fixedFrameRate]: false when it wasn't asked, or
+  /// when the camera or platform can't; null before the camera is
+  /// initialized. With a `CameraController`, pass its `cameraId`.
+  bool? isFrameRateFixed(int cameraId) => _frameRateFixed[cameraId];
 
   /// Broadcast stream for all camera events, filtered by cameraId downstream.
   final StreamController<CameraEvent> _eventStreamController =
@@ -323,6 +332,7 @@ class CameraDesktopPlugin extends CameraPlatform {
   }) async {
     final settings = _settings[_cameraNames[cameraId]];
     final fullRange = settings?.yuv420Range == CameraDesktopYuvRange.full;
+    final fixedFrameRate = settings?.fixedFrameRate ?? false;
     try {
       final result = await _channel.invokeMapMethod<String, dynamic>(
         'initialize',
@@ -331,8 +341,11 @@ class CameraDesktopPlugin extends CameraPlatform {
           'imageFormatGroup': imageFormatGroup.name(),
           // only when not the default
           if (fullRange) 'yuv420Range': 'full',
+          if (fixedFrameRate) 'fixedFrameRate': true,
         },
       );
+      // Platforms that can't hold the rate don't report it.
+      _frameRateFixed[cameraId] = result?['frameRateFixed'] == true;
       if (fullRange && imageFormatGroup == ImageFormatGroup.yuv420) {
         _fullRangeCameras.add(cameraId);
       } else {
@@ -379,6 +392,7 @@ class CameraDesktopPlugin extends CameraPlatform {
       _textureIds.remove(cameraId);
       _cameraNames.remove(cameraId);
       _fullRangeCameras.remove(cameraId);
+      _frameRateFixed.remove(cameraId);
       final imageController = _imageStreamControllers.remove(cameraId);
       if (imageController != null && !imageController.isClosed) {
         imageController.close();
