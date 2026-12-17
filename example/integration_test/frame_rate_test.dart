@@ -162,6 +162,55 @@ void main() {
       }
     }
   }, timeout: const Timeout(Duration(minutes: 5)));
+
+  testWidgets('CameraDesktopSettings.fixedFrameRate is reported', (
+    tester,
+  ) async {
+    final all = Platform.isMacOS && _ciCamera.isEmpty
+        ? await cameras()
+        : const <CameraDescription>[];
+    if (all.isEmpty) {
+      markTestSkipped('macOS cameras only.');
+      return;
+    }
+    for (final camera in all) {
+      // fps null: hold the format's own rate (30 on every camera tested).
+      for (final (fixed, fps) in [(false, 30), (true, 30), (true, null)]) {
+        plugin.setCameraSettings(
+          camera,
+          CameraDesktopSettings(fixedFrameRate: fixed),
+        );
+        final cameraId = await plugin.createCameraWithSettings(
+          camera,
+          MediaSettings(resolutionPreset: ResolutionPreset.high, fps: fps),
+        );
+        try {
+          expect(plugin.isFrameRateFixed(cameraId), isNull);
+          await plugin.initializeCamera(cameraId);
+          final held = plugin.isFrameRateFixed(cameraId);
+          final delivered = await measure(cameraId);
+          // ignore: avoid_print
+          print(
+            '[frame-rate] ${camera.name}: fixedFrameRate $fixed, '
+            'fps ${fps ?? 'none'}, held $held, '
+            'delivered ${delivered.toStringAsFixed(1)} fps',
+          );
+          if (!fixed) {
+            expect(held, isFalse);
+          } else if (held == true) {
+            // Held (built-in cameras and Continuity Camera): the rate, even
+            // in dim light.
+            expect(delivered, greaterThan(30 * 0.85));
+          }
+          // Not held (external cameras): their own auto exposure may still
+          // slow them down.
+        } finally {
+          await plugin.dispose(cameraId);
+          plugin.setCameraSettings(camera, null);
+        }
+      }
+    }
+  }, timeout: const Timeout(Duration(minutes: 5)));
 }
 
 /// Relative tolerance of the delivered rate on CI's virtual cameras.

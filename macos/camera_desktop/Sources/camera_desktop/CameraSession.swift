@@ -62,6 +62,12 @@ class CameraSession: NSObject {
     /// Pending initialization result callback, called when the first frame arrives.
     private var pendingInitResult: FlutterResult?
 
+    /// Whether the app asked to hold the frame rate (`CameraDesktopSettings.fixedFrameRate`).
+    private var fixedFrameRateRequested = false
+    /// Whether the rate is held, checked at the first frame and reported to
+    /// Dart with it.
+    private var frameRateFixed = false
+
     struct CameraConfig {
         let deviceId: String
         let resolutionPreset: Int
@@ -110,8 +116,14 @@ class CameraSession: NSObject {
     }
 
     /// Initializes the AVCaptureSession. Responds asynchronously when the first frame arrives.
-    func initialize(pixelFormat: OSType = kCVPixelFormatType_32BGRA, result: @escaping FlutterResult) {
+    ///
+    /// With [fixedFrameRate] the camera may not slow down below its frame
+    /// rate in dim light (see `applyFrameRate`).
+    func initialize(pixelFormat: OSType = kCVPixelFormatType_32BGRA,
+                    fixedFrameRate: Bool = false,
+                    result: @escaping FlutterResult) {
         self.pixelFormat = pixelFormat
+        self.fixedFrameRateRequested = fixedFrameRate
         AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
             guard let self = self else { return }
             if !granted {
@@ -261,12 +273,13 @@ class CameraSession: NSObject {
         }
 
         // Run the camera at the frame rate the app asked for, within the
-        // chosen format. Like the format, it must be set with the lock held
-        // until the session starts.
-        if let fps = config.requestedFps,
+        // chosen format, and hold it there if asked. Like the format, it must
+        // be set with the lock held until the session starts.
+        if config.requestedFps != nil || fixedFrameRateRequested,
            heldForFormat || (try? device.lockForConfiguration()) != nil {
             heldForFormat = true
-            CameraSession.applyFrameRate(fps, to: device)
+            CameraSession.applyFrameRate(config.requestedFps, fixed: fixedFrameRateRequested,
+                                         to: device)
         }
 
         // Mirror at the capture source so all consumers get mirrored frames.
@@ -574,6 +587,15 @@ extension CameraSession: AVCaptureVideoDataOutputSampleBufferDelegate,
         let isFirstFrame = !firstFrameReceived
         if isFirstFrame {
             firstFrameReceived = true
+            // Checked now: right after being set, the limits can still read
+            // as the format's (for example 30-15 fps) until the session runs.
+            if fixedFrameRateRequested, let device = videoDevice {
+                frameRateFixed = CameraSession.holdsFrameRate(
+                    isExternal: CameraSession.isExternal(device),
+                    minFrameDuration: device.activeVideoMinFrameDuration,
+                    maxFrameDuration: device.activeVideoMaxFrameDuration)
+            }
+            let frameRateFixed = self.frameRateFixed
             actualWidth = width
             actualHeight = height
 
@@ -583,6 +605,7 @@ extension CameraSession: AVCaptureVideoDataOutputSampleBufferDelegate,
                 pending([
                     "previewWidth": Double(width),
                     "previewHeight": Double(height),
+                    "frameRateFixed": frameRateFixed,
                 ])
             }
         }
@@ -685,12 +708,20 @@ extension CameraSession {
 
     /// Sets [device]'s frame rate (its configuration lock held) to the
     /// supported rate for [requested] in its active format (see
-    /// `supportedFrameRate`).
+    /// `supportedFrameRate`), or keeps the format's rate when nil.
     ///
     /// The rate is the most the camera delivers: within a range such as
     /// 15-30 fps the camera may still slow down in dim light, to expose
-    /// longer. A single-rate range (common on USB cameras) is fixed.
-    static func applyFrameRate(_ requested: Double, to device: AVCaptureDevice) {
+    /// longer, unless [fixed], which sets the slowest rate to the same.
+    static func applyFrameRate(_ requested: Double?, fixed: Bool = false,
+                               to device: AVCaptureDevice) {
+        guard let requested = requested else {
+            if fixed {
+                let duration = device.activeVideoMinFrameDuration
+                device.activeVideoMaxFrameDuration = duration
+            }
+            return
+        }
         let format = device.activeFormat
         // Some cameras (an iPhone as Continuity Camera) keep the rate they last
         // ran at, ignoring new durations, while their format stays the same.
@@ -717,6 +748,24 @@ extension CameraSession {
             duration = CMTime(value: 1000, timescale: CMTimeScale((rate * 1000).rounded()))
         }
         device.activeVideoMinFrameDuration = duration
-        device.activeVideoMaxFrameDuration = range.maxFrameDuration
+        device.activeVideoMaxFrameDuration = fixed ? duration : range.maxFrameDuration
+    }
+
+    /// Whether a camera holds its frame rate: its slowest rate equals its
+    /// fastest, and AVFoundation controls its exposure. An external (USB)
+    /// camera's own auto exposure can still lower its rate in dim light (the
+    /// UVC auto exposure priority control, which macOS does not expose).
+    static func holdsFrameRate(isExternal: Bool, minFrameDuration: CMTime,
+                               maxFrameDuration: CMTime) -> Bool {
+        !isExternal && minFrameDuration.isValid
+            && CMTimeCompare(minFrameDuration, maxFrameDuration) == 0
+    }
+
+    /// Whether [device] is an external camera (USB and the like).
+    static func isExternal(_ device: AVCaptureDevice) -> Bool {
+        if #available(macOS 14.0, *) {
+            return device.deviceType == .external
+        }
+        return device.deviceType == .externalUnknown
     }
 }

@@ -689,6 +689,86 @@ void main() {
       expect((await initArgs(camera)).containsKey('yuv420Range'), isFalse);
     });
 
+    test('fixedFrameRate is sent only when set, and isFrameRateFixed reports '
+        'what the platform held', () async {
+      const camera = CameraDescription(
+        name: 'Test Camera (abc)',
+        lensDirection: CameraLensDirection.external,
+        sensorOrientation: 0,
+      );
+      // The platform reply: held when asked (macOS), or not reported at all
+      // (a platform that can't hold the rate).
+      var reportsFixed = true;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (MethodCall call) async {
+            log.add(call);
+            final args = call.arguments as Map<Object?, Object?>?;
+            return switch (call.method) {
+              'create' => {'cameraId': 1, 'textureId': 1},
+              'initialize' => {
+                'previewWidth': 2.0,
+                'previewHeight': 2.0,
+                if (reportsFixed)
+                  'frameRateFixed': args?['fixedFrameRate'] == true,
+              },
+              _ => null,
+            };
+          });
+      addTearDown(() => plugin.setCameraSettings(camera, null));
+
+      Future<(Map<Object?, Object?>, bool?)> open() async {
+        final id = await plugin.createCamera(camera, ResolutionPreset.high);
+        expect(plugin.isFrameRateFixed(id), isNull, reason: 'before init');
+        await plugin.initializeCamera(id);
+        final fixed = plugin.isFrameRateFixed(id);
+        await plugin.dispose(id);
+        expect(plugin.isFrameRateFixed(id), isNull, reason: 'after dispose');
+        final args =
+            log.lastWhere((call) => call.method == 'initialize').arguments
+                as Map<Object?, Object?>;
+        return (args, fixed);
+      }
+
+      // Not asked: not sent, not held.
+      var (args, fixed) = await open();
+      expect(args.containsKey('fixedFrameRate'), isFalse);
+      expect(fixed, isFalse);
+
+      plugin.setCameraSettings(
+        camera,
+        const CameraDesktopSettings(fixedFrameRate: true),
+      );
+      (args, fixed) = await open();
+      expect(args['fixedFrameRate'], isTrue);
+      expect(fixed, isTrue);
+
+      // A platform that doesn't report it can't hold the rate.
+      reportsFixed = false;
+      (args, fixed) = await open();
+      expect(args['fixedFrameRate'], isTrue);
+      expect(fixed, isFalse);
+    });
+
+    test('CameraDesktopSettings compares by value', () {
+      const a = CameraDesktopSettings(fixedFrameRate: true);
+      expect(a, const CameraDesktopSettings(fixedFrameRate: true));
+      expect(
+        a.hashCode,
+        const CameraDesktopSettings(fixedFrameRate: true).hashCode,
+      );
+      expect(a, isNot(const CameraDesktopSettings()));
+      expect(
+        a,
+        isNot(
+          const CameraDesktopSettings(
+            yuv420Range: CameraDesktopYuvRange.full,
+            fixedFrameRate: true,
+          ),
+        ),
+      );
+      expect(a.toString(), contains('fixedFrameRate: true'));
+    });
+
     test('a full range camera\'s fallback frames are 420f; other range '
         'frames are dropped', () async {
       const fullRangeCamera = CameraDescription(
