@@ -30,7 +30,7 @@ const int imageStreamFormatNv12FullRange = 3;
 ///   uint8_t pixels[]      (offset 32)
 ///
 /// BGRA (every platform by default): one plane, `bytes_per_row * height`.
-/// NV12 (macOS with `ImageFormatGroup.yuv420`): the Y plane
+/// NV12 (every platform with `ImageFormatGroup.yuv420`): the Y plane
 /// (`bytes_per_row * height`) followed by the interleaved CbCr plane
 /// (`plane1_bytes_per_row * ((height + 1) ~/ 2)`).
 final class ImageStreamBuffer extends Struct {

@@ -11,6 +11,7 @@
 
 #include "camera_texture.h"
 #include "device_enumerator.h"
+#include "pixel_utils.h"
 #include "record_handler.h"
 
 enum class CameraBackend {
@@ -61,6 +62,8 @@ class Camera {
 
   // Builds and starts the GStreamer pipeline. Responds to |method_call|
   // asynchronously once the first frame arrives or an error/timeout occurs.
+  // Its `imageFormatGroup` and `yuv420Range` arguments choose the image
+  // stream's format (see pixel_utils::SelectStreamFormat).
   void Initialize(FlMethodCall* method_call);
 
   // Captures a still image and saves it to a temporary JPEG file.
@@ -138,6 +141,11 @@ class Camera {
 
   std::atomic<bool> image_streaming_;
 
+  // Image stream frame format, set by Initialize before the pipeline starts
+  // and read on the GStreamer streaming thread.
+  std::atomic<pixel_utils::StreamFormat> stream_format_{
+      pixel_utils::StreamFormat::kBgra};
+
   // FFI image stream shared buffer.
   // NOTE: The |ready| field acts as a release/acquire flag between the
   // GStreamer thread (writer) and Dart (reader). The native side MUST issue a
@@ -148,9 +156,12 @@ class Camera {
     int32_t  width;
     int32_t  height;
     int32_t  bytes_per_row;
-    int32_t  format;       // 0=BGRA, 1=RGBA
+    int32_t  format;       // 0=BGRA, 1=RGBA, 2=NV12 video, 3=NV12 full
     int32_t  ready;        // 1=Dart may read, 0=native writing
-    int32_t  _pad;
+    int32_t  plane1_bytes_per_row;  // NV12 CbCr plane, else 0
+    // BGRA: bytes_per_row * height. NV12: the Y plane (bytes_per_row *
+    // height) followed by the CbCr plane (plane1_bytes_per_row *
+    // ((height + 1) / 2)), as on macOS.
     uint8_t  pixels[];     // flexible array member
   };
 

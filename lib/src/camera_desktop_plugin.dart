@@ -201,9 +201,9 @@ class CameraDesktopPlugin extends CameraPlatform {
   }
 
   /// Builds an NV12 MethodChannel fallback frame (`formatCode` + two
-  /// `planes`, sent by macOS for `ImageFormatGroup.yuv420`), or returns null
-  /// for any other planar layout. A [fullRange] camera sends `'420f'`
-  /// frames, others `'420v'`.
+  /// `planes`, sent by every platform for `ImageFormatGroup.yuv420`), or
+  /// returns null for any other planar layout. A [fullRange] camera sends
+  /// `'420f'` frames, others `'420v'`.
   static CameraImageData? _planarFrame(
     Map<Object?, Object?> args,
     int width,
@@ -329,7 +329,7 @@ class CameraDesktopPlugin extends CameraPlatform {
         {
           'cameraId': cameraId,
           'imageFormatGroup': imageFormatGroup.name(),
-          // only when not the default (macOS reads it; others ignore it)
+          // only when not the default
           if (fullRange) 'yuv420Range': 'full',
         },
       );

@@ -182,6 +182,12 @@ jobs:
             test/native/windows_frame_rate_selection_test.cc \
             -o windows_frame_rate_selection_test
           ./windows_frame_rate_selection_test
+      # -O3, as Flutter's Linux template builds release apps and plugins.
+      - name: Time the yuv420 (NV12) stream conversion
+        run: |
+          g++ -std=c++17 -O3 -Wall -Wextra -Werror -Wconversion -Ilinux \
+            test/native/nv12_benchmark.cc -o nv12_benchmark
+          ./nv12_benchmark
 
   test-native-windows:
     runs-on: windows-latest
@@ -195,11 +201,18 @@ jobs:
           windows_pixel_utils_test.exe || exit /b 1
           cl /nologo /std:c++17 /W4 /WX /EHsc /utf-8 /Iwindows /Itest\native test\native\windows_frame_rate_selection_test.cc /Fe:windows_frame_rate_selection_test.exe || exit /b 1
           windows_frame_rate_selection_test.exe
+      # /O2, as CMake builds Windows release apps and plugins.
+      - name: Time the yuv420 (NV12) stream conversion
+        shell: cmd
+        run: |
+          cl /nologo /std:c++17 /O2 /W4 /WX /EHsc /utf-8 /Iwindows test\native\nv12_benchmark.cc /Fe:nv12_benchmark.exe || exit /b 1
+          nv12_benchmark.exe
 
   # End-to-end image stream check on Linux without real hardware: a
   # v4l2loopback virtual camera is fed a solid red picture, and the example's
   # integration test asserts the streamed bytes are really BGRA (red in byte 2)
-  # on both the FFI and MethodChannel paths. A second test measures the rate
+  # on both the FFI and MethodChannel paths, and that yuv420 streams are NV12
+  # with BT.601 red in both ranges. A second test measures the rate
   # MediaSettings.fps delivers.
   test-linux-stream-e2e:
     runs-on: ubuntu-latest
@@ -264,6 +277,11 @@ jobs:
           cd example
           xvfb-run -a flutter test integration_test/image_stream_format_test.dart \
             -d linux --dart-define=EXPECT_RED_CAMERA=true
+      - name: Run the yuv420 (NV12) stream integration test
+        run: |
+          cd example
+          xvfb-run -a flutter test integration_test/image_stream_yuv420_test.dart \
+            -d linux --dart-define=EXPECT_RED_CAMERA=true
       - name: Run the frame rate integration test
         run: |
           cd example
@@ -278,7 +296,8 @@ jobs:
   # fps, see windows/fake_camera_source.h) that feeds the real Media
   # Foundation capture engine, and the integration test asserts the streamed
   # bytes are really BGRA (red in byte 2) on both the FFI and MethodChannel
-  # paths. A second test measures the rate MediaSettings.fps delivers.
+  # paths, and that yuv420 streams are NV12 with BT.601 red in both ranges. A
+  # second test measures the rate MediaSettings.fps delivers.
   test-windows-stream-e2e:
     runs-on: windows-latest
     timeout-minutes: 30
@@ -304,6 +323,14 @@ jobs:
           flutter test integration_test/image_stream_format_test.dart \
             -d windows --dart-define=EXPECT_RED_CAMERA=true -v 2>&1 \
             | tee ../e2e.log | grep -E "stream-format-test|tests passed|failed|Error|Exception"
+      - name: Run the yuv420 (NV12) stream integration test
+        shell: bash
+        run: |
+          set -o pipefail
+          cd example
+          flutter test integration_test/image_stream_yuv420_test.dart \
+            -d windows --dart-define=EXPECT_RED_CAMERA=true -v 2>&1 \
+            | tee ../e2e-yuv420.log | grep -E "yuv420-test|tests passed|failed|Error|Exception"
       - name: Run the frame rate integration test
         shell: bash
         run: |
@@ -315,4 +342,6 @@ jobs:
       - name: Plugin and fake camera log
         if: always()
         shell: bash
-        run: grep -E "camera_desktop/windows|stream-format-test|error C[0-9]|error LNK|warning C[0-9]" e2e.log | tail -120 || true
+        run: |
+          grep -E "camera_desktop/windows|stream-format-test|error C[0-9]|error LNK|warning C[0-9]" e2e.log | tail -120 || true
+          grep -E "camera_desktop/windows|yuv420-test|error C[0-9]|error LNK|warning C[0-9]" e2e-yuv420.log | tail -120 || true

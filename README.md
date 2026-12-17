@@ -237,13 +237,13 @@ final decoded = img.Image.fromBytes(
 );
 ```
 
-### YUV 4:2:0 on macOS
+### YUV 4:2:0
 
-Since 2.1.0, `ImageFormatGroup.yuv420` on macOS works as it does with `camera`
-on iOS (`camera_avfoundation`): the camera captures bi-planar 4:2:0 video range
-(NV12, `kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange`), and stream frames
-have the same layout as on iOS. Earlier versions ignored the request and
-streamed BGRA.
+`ImageFormatGroup.yuv420` works as it does with `camera` on iOS
+(`camera_avfoundation`) on every desktop platform: macOS since 2.1.0, Linux and
+Windows since 2.3.0. Stream frames are bi-planar 4:2:0 video range (NV12,
+`kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange`) with the same layout as on
+iOS. Earlier versions ignored the request and streamed BGRA.
 
 ```dart
 final controller = CameraController(
@@ -258,16 +258,31 @@ final controller = CameraController(
 - `planes[0]` is the luma (Y) plane, one byte per pixel at full resolution. It
   is a grayscale image, ready for computer vision without color conversion.
 - `planes[1]` is the interleaved chroma (Cb, Cr) plane at half the width and
-  height, 2 bytes per sample.
+  height, 2 bytes per sample. Odd sizes round up: a 641x481 frame has 321x241
+  CbCr samples.
 - Use each plane's `bytesPerRow` as its row stride.
 
-Frames are a third of the size of BGRA (1.5 instead of 4 bytes per pixel),
-and the camera produces 4:2:0 natively, so no conversion happens on capture.
+Frames are a third of the size of BGRA (1.5 instead of 4 bytes per pixel).
 The preview, `takePicture` and video recording work the same in either format.
+Other groups (`jpeg`, `nv21`) fall back to BGRA everywhere, as on iOS.
 
-Linux and Windows ignore the requested `imageFormatGroup` and stream BGRA, so
-check `image.format.group` when supporting several platforms. Other groups
-(`jpeg`, `nv21`) fall back to BGRA everywhere, as on iOS.
+On macOS the camera produces 4:2:0 natively, so no conversion happens on
+capture. Linux and Windows already turn every camera frame into RGB for the
+preview, and convert that to NV12 for the stream on the CPU:
+
+- The matrix is **BT.601** (Rec. 601), the matrix of JPEG and of most YUV to
+  RGB code written for camera frames. Its luma is the usual grayscale
+  `0.299 R + 0.587 G + 0.114 B`.
+- The range is **video range**, as `'420v'` says: Y is 16-235 and Cb, Cr are
+  16-240. Pure red, for example, is Y 81, Cb 90, Cr 240.
+- Each CbCr sample is the average of the 2x2 pixels it covers (fewer at the
+  right and bottom edges of odd sizes).
+- The conversion runs only while a `yuv420` stream is active. On one core of
+  a GitHub Actions runner a 1920x1080 frame takes 1.2 to 2.7 ms on Linux and
+  4 to 6 ms on Windows (4 to 18% of the frame time at 30 fps), and a
+  1280x720 frame less than half of that.
+- With full range (below), Y and CbCr span 0-255 instead. Pure red is then
+  Y 76, Cb 85, Cr 255.
 
 #### Full range
 
@@ -283,9 +298,9 @@ grayscale image, ask for full range for that camera before it is initialized
 ```
 
 Frames then have `image.format.raw` `875704422` (`'420f'`,
-`kCVPixelFormatType_420YpCbCr8BiPlanarFullRange`) and the same layout.
-`setCameraSettings(camera, null)` returns the camera to the defaults. Linux and
-Windows ignore the setting.
+`kCVPixelFormatType_420YpCbCr8BiPlanarFullRange`) and the same layout, on
+macOS, Linux and Windows. `setCameraSettings(camera, null)` returns the camera
+to the defaults.
 
 ## Platform Capabilities
 
