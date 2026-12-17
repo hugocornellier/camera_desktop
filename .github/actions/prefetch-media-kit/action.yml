@@ -1,0 +1,47 @@
+name: Prefetch media_kit native archives
+description: >-
+  Downloads the archives that media_kit's native build scripts fetch (libmpv
+  and ANGLE on Windows, mimalloc on Linux, the libmpv xcframeworks on macOS)
+  with retries and checksum checks, before the example app is built. Their own
+  build scripts download once with no retry, so one truncated download failed
+  the whole job ("Integrity check failed"). See ci/prefetch_media_kit.py.
+inputs:
+  platform:
+    description: 'windows, linux or macos'
+    required: true
+  dest:
+    description: >-
+      CMake build folder(s) under example/ that get the archives, space
+      separated (windows and linux only)
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    # Keyed by the lockfile, which pins the media_kit versions and so the
+    # archives. The script checks every cached archive's MD5 before use.
+    - name: Restore cached media_kit archives
+      if: inputs.platform != 'macos'
+      uses: actions/cache@v6
+      with:
+        path: ${{ runner.temp }}/media-kit-archives
+        key: media-kit-archives-${{ runner.os }}-${{ hashFiles('example/pubspec.lock', 'ci/prefetch_media_kit.py') }}
+
+    - name: Download and verify media_kit archives
+      shell: bash
+      # Not PLATFORM: Windows env names ignore case, and ilammy/msvc-dev-cmd
+      # exports Platform=x64, which would replace it.
+      env:
+        MEDIA_KIT_PLATFORM: ${{ inputs.platform }}
+        MEDIA_KIT_DEST: ${{ inputs.dest }}
+      run: |
+        set -eo pipefail
+        cd example
+        flutter pub get
+        if [ "$RUNNER_OS" = Windows ]; then py=python; else py=python3; fi
+        set -- "$MEDIA_KIT_PLATFORM"
+        if [ "$MEDIA_KIT_PLATFORM" != macos ]; then
+          set -- "$@" --cache "$RUNNER_TEMP/media-kit-archives"
+          for d in $MEDIA_KIT_DEST; do set -- "$@" --dest "$d"; done
+        fi
+        "$py" "$GITHUB_WORKSPACE/ci/prefetch_media_kit.py" "$@"

@@ -45,6 +45,11 @@ jobs:
             libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-plugins-good \
             libmpv-dev
+      - name: Prefetch media_kit native archives
+        uses: ./.github/actions/prefetch-media-kit
+        with:
+          platform: linux
+          dest: build/linux/x64/release
       - run: cd example && flutter build linux
 
   build-macos:
@@ -54,6 +59,10 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+      - name: Prefetch media_kit native archives
+        uses: ./.github/actions/prefetch-media-kit
+        with:
+          platform: macos
       - run: cd example && flutter build macos
 
   test-macos-native:
@@ -63,6 +72,10 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+      - name: Prefetch media_kit native archives
+        uses: ./.github/actions/prefetch-media-kit
+        with:
+          platform: macos
       - run: cd example && flutter build macos --debug
       - name: Run XCTests
         run: |
@@ -138,6 +151,11 @@ jobs:
         shell: cmd
         run: cl /c /WX /utf-8 /nologo ci\cp936_repro.cpp
 
+      - name: Prefetch media_kit native archives
+        uses: ./.github/actions/prefetch-media-kit
+        with:
+          platform: windows
+          dest: build/windows/x64
       - name: Build the example (generates the plugin vcxproj)
         run: cd example && flutter build windows
 
@@ -243,6 +261,11 @@ jobs:
             "linux-headers-$(uname -r)" \
             $extra \
             v4l2loopback-dkms
+      - name: Prefetch media_kit native archives
+        uses: ./.github/actions/prefetch-media-kit
+        with:
+          platform: linux
+          dest: build/linux/x64/debug
       - name: Create a virtual camera
         run: |
           sudo modprobe videodev
@@ -309,6 +332,11 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+      - name: Prefetch media_kit native archives
+        uses: ./.github/actions/prefetch-media-kit
+        with:
+          platform: windows
+          dest: build/windows/x64
       - name: Media Foundation diagnostics
         shell: pwsh
         run: |
