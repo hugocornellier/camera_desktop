@@ -1,10 +1,11 @@
 name: Prefetch media_kit native archives
 description: >-
   Downloads the archives that media_kit's native build scripts fetch (libmpv
-  and ANGLE on Windows, mimalloc on Linux, the libmpv xcframeworks on macOS)
-  with retries and checksum checks, before the example app is built. Their own
-  build scripts download once with no retry, so one truncated download failed
-  the whole job ("Integrity check failed"). See ci/prefetch_media_kit.py.
+  and ANGLE on Windows, mimalloc on Linux, the libmpv xcframeworks and the mpv
+  headers on macOS) with retries and checksum checks, before the example app
+  is built. Their own build scripts download once with no retry, so one
+  truncated download failed the whole job ("Integrity check failed"). See
+  ci/prefetch_media_kit.py.
 inputs:
   platform:
     description: 'windows, linux or macos'
