@@ -11,16 +11,19 @@ import 'camera_settings.dart';
 enum CameraDesktopCaptureEncoding {
   /// Bi-planar 4:2:0 YUV. macOS: `420v` (video range) and `420f` (full
   /// range), listed as separate formats. On macOS a USB camera's MJPEG modes
-  /// are decoded by the system and listed as `420v` too.
+  /// are decoded by the system and listed as `420v` too. Windows and Linux:
+  /// `NV12`.
   nv12,
 
-  /// Packed 4:2:2 YUV, Y0 Cb Y1 Cr. macOS: `yuvs`.
+  /// Packed 4:2:2 YUV, Y0 Cb Y1 Cr. macOS: `yuvs`. Windows: `YUY2`. Linux:
+  /// `YUYV`.
   yuy2,
 
-  /// Packed 4:2:2 YUV, Cb Y0 Cr Y1. macOS: `2vuy`.
+  /// Packed 4:2:2 YUV, Cb Y0 Cr Y1. macOS: `2vuy`. Windows and Linux: `UYVY`.
   uyvy,
 
-  /// Motion JPEG. macOS: `dmb1` or `jpeg`, when a camera lists it.
+  /// Motion JPEG. macOS: `dmb1` or `jpeg`, when a camera lists it. Windows:
+  /// `MJPG`. Linux: `MJPG` or `JPEG`.
   mjpeg,
 }
 
@@ -104,8 +107,11 @@ class CameraDesktopCaptureFormat {
   /// The encoding's common name, or null when it has none.
   final CameraDesktopCaptureEncoding? encoding;
 
-  /// The platform's code for the encoding, as a four-character string
-  /// (macOS: the format's media subtype, such as `420v` or `yuvs`).
+  /// The platform's code for the encoding. macOS: the format's media
+  /// subtype, such as `420v` or `yuvs`. Windows: the Media Foundation
+  /// subtype's four-character code, such as `YUY2`, `NV12` or `MJPG`, or a
+  /// name such as `RGB32` for the subtypes that have none. Linux: the V4L2
+  /// pixel format, such as `YUYV`, `MJPG` or `NV12`.
   final String rawEncoding;
 
   /// The frame rates the format supports.

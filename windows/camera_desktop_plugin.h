@@ -52,6 +52,9 @@ class CameraDesktopPlugin : public flutter::Plugin {
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
   void HandleGetPlatformCapabilities(
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+  void HandleAvailableCaptureFormats(
+      const flutter::EncodableMap& args,
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
   void HandleCreate(
       const flutter::EncodableMap& args,
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);

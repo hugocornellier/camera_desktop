@@ -9,6 +9,7 @@ list(APPEND PLUGIN_SOURCES
   "camera_desktop_plugin.cc"
   "camera_texture.cc"
   "camera.cc"
+  "capture_formats.cc"
   "device_enumerator.cc"
   "photo_handler.cc"
   "record_handler.cc"

@@ -131,8 +131,8 @@ class CameraDesktopPlugin extends CameraPlatform {
 
   /// Whether [camera] can list and select capture formats
   /// ([availableCaptureFormats], [CameraDesktopSettings.captureFormat]):
-  /// true on macOS; false where the camera's capture path can't, or the
-  /// platform doesn't implement it.
+  /// true on macOS and Windows, and on Linux for V4L2 cameras; false for
+  /// Linux PipeWire cameras, and where the platform doesn't implement it.
   Future<bool> supportsCaptureFormatSelection(CameraDescription camera) =>
       _supportsCaptureFormatSelection(camera.name);
 

@@ -8,8 +8,10 @@
 #include <atomic>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "camera_texture.h"
+#include "capture_format_chooser.h"
 #include "device_enumerator.h"
 #include "frame_rate_hold.h"
 #include "pixel_utils.h"
@@ -39,6 +41,8 @@ struct CameraConfig {
   int target_width;
   int target_height;
   int target_fps;
+  // MediaSettings.fps as passed, or 0 when it wasn't (target_fps is then 30).
+  double requested_fps = 0.0;
   int target_bitrate;
   int audio_bitrate = 0;
   CameraBackend backend = CameraBackend::kV4L2;
@@ -56,6 +60,13 @@ class Camera {
   int camera_id() const { return camera_id_; }
   int64_t texture_id() const { return texture_id_; }
   CameraState state() const { return state_; }
+  const CameraConfig& config() const { return config_; }
+
+  // The formats Initialize listed (availableCaptureFormats), empty before
+  // it or for a PipeWire camera. Main thread only.
+  const std::vector<capture_format::Format>& listed_formats() const {
+    return formats_;
+  }
 
   // Allocates the texture and registers it. Must be called before Initialize.
   // Returns the texture_id on success, -1 on failure.
@@ -66,7 +77,8 @@ class Camera {
   // Its `imageFormatGroup` and `yuv420Range` arguments choose the image
   // stream's format (see pixel_utils::SelectStreamFormat), and
   // `fixedFrameRate` asks the camera to hold its frame rate in dim light
-  // (see HoldFrameRate).
+  // (see HoldFrameRate). `captureFormat` (CameraDesktopSettings.captureFormat)
+  // captures in exactly that format instead of the preset's.
   void Initialize(FlMethodCall* method_call);
 
   // Captures a still image and saves it to a temporary JPEG file.
@@ -100,7 +112,11 @@ class Camera {
 
  private:
   bool BuildPipeline(GError** error);
-  void RespondToPendingInit(bool success, const char* error_message);
+  void RespondToPendingInit(bool success, const char* error_message,
+                            const char* error_code = "initialization_failed");
+
+  // The format v4l2src negotiated, as the response's captureFormat, or null.
+  FlValue* ActiveCaptureFormat();
 
   // fixedFrameRate: turns off the V4L2 camera's auto exposure priority
   // (V4L2_CID_EXPOSURE_AUTO_PRIORITY) so auto exposure can't lower the frame
@@ -155,6 +171,18 @@ class Camera {
   // and read on the GStreamer streaming thread.
   std::atomic<pixel_utils::StreamFormat> stream_format_{
       pixel_utils::StreamFormat::kBgra};
+
+  // CameraDesktopSettings.captureFormat and the camera's formats, set by
+  // Initialize; main thread only. The pipeline delivers run_width_ x
+  // run_height_ at run_fps_: the preset's target, or the requested format's
+  // size at the rate chosen for it.
+  bool has_capture_request_ = false;
+  capture_format::Request capture_request_;
+  std::vector<capture_format::Format> formats_;
+  int requested_format_ = -1;
+  int run_width_ = 0;
+  int run_height_ = 0;
+  double run_fps_ = 0.0;
 
   // fixedFrameRate, set by Initialize; main thread only.
   bool frame_rate_fixed_requested_ = false;
