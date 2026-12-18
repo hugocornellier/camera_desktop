@@ -139,6 +139,14 @@ cameras and Continuity Camera. An external USB camera is set the same way but
 reported as not held, because its own auto exposure can still slow it down,
 which macOS doesn't let apps control.
 
+On Linux and Windows, `fixedFrameRate` turns off the camera's auto exposure
+priority, a UVC control most USB webcams have (`exposure_auto_priority` in
+`v4l2-ctl --list-ctrls`), so auto exposure can't lower the rate. It is set
+back when the camera is disposed; an app killed before that leaves it off
+until the camera is unplugged. `isFrameRateFixed` is true when the camera
+has the control and it reads back off, and false for cameras without it (many
+virtual cameras) and for PipeWire cameras on Linux, which still open as usual.
+
 ## Platform-Specific Setup
 
 ### Linux

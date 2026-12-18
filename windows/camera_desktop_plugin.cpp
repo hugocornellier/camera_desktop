@@ -432,10 +432,14 @@ void CameraDesktopPlugin::HandleInitialize(
     const auto* value = std::get_if<std::string>(&it->second);
     return value ? value->c_str() : nullptr;
   };
+  auto fixed_it = args.find(flutter::EncodableValue("fixedFrameRate"));
+  const bool* fixed_frame_rate =
+      fixed_it == args.end() ? nullptr : std::get_if<bool>(&fixed_it->second);
   camera->Initialize(std::move(result),
                      pixel_utils::SelectStreamFormat(
                          string_arg("imageFormatGroup"),
-                         string_arg("yuv420Range")));
+                         string_arg("yuv420Range")),
+                     fixed_frame_rate != nullptr && *fixed_frame_rate);
 }
 
 void CameraDesktopPlugin::HandleTakePicture(
