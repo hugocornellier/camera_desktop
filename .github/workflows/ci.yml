@@ -207,6 +207,14 @@ jobs:
               test/native/frame_rate_hold_test.cc -o "${t}_frame_rate_hold_test"
             "./${t}_frame_rate_hold_test"
           done
+          for t in linux windows; do
+            g++ -std=c++17 -Wall -Wextra -Werror -Wconversion \
+              -fsanitize=address,undefined -fno-sanitize-recover=all \
+              -I"$t" -Itest/native \
+              test/native/capture_format_chooser_test.cc \
+              -o "${t}_capture_format_chooser_test"
+            "./${t}_capture_format_chooser_test"
+          done
       # -O3, as Flutter's Linux template builds release apps and plugins.
       - name: Time the yuv420 (NV12) stream conversion
         run: |
@@ -227,7 +235,9 @@ jobs:
           cl /nologo /std:c++17 /W4 /WX /EHsc /utf-8 /Iwindows /Itest\native test\native\windows_frame_rate_selection_test.cc /Fe:windows_frame_rate_selection_test.exe || exit /b 1
           windows_frame_rate_selection_test.exe || exit /b 1
           cl /nologo /std:c++17 /W4 /WX /EHsc /utf-8 /Iwindows /Itest\native test\native\frame_rate_hold_test.cc /Fe:windows_frame_rate_hold_test.exe || exit /b 1
-          windows_frame_rate_hold_test.exe
+          windows_frame_rate_hold_test.exe || exit /b 1
+          cl /nologo /std:c++17 /W4 /WX /EHsc /utf-8 /Iwindows /Itest\native test\native\capture_format_chooser_test.cc /Fe:windows_capture_format_chooser_test.exe || exit /b 1
+          windows_capture_format_chooser_test.exe
       # /O2, as CMake builds Windows release apps and plugins.
       - name: Time the yuv420 (NV12) stream conversion
         shell: cmd
@@ -242,6 +252,9 @@ jobs:
   # with BT.601 red in both ranges. A second test measures the rate
   # MediaSettings.fps delivers, and that CameraDesktopSettings.fixedFrameRate
   # is reported not held (the loopback camera has no auto exposure priority).
+  # Last, two loopback cameras fed different formats (YUY2 640x480 at 30 fps
+  # and motion JPEG 320x240 at 15 fps) check capture format listing and
+  # selection (CameraDesktopSettings.captureFormat).
   test-linux-stream-e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -320,9 +333,48 @@ jobs:
           cd example
           xvfb-run -a flutter test integration_test/frame_rate_test.dart \
             -d linux --dart-define=FRAME_RATE_TEST_CAMERA=linux-loopback
+      - name: Create two virtual cameras in different formats
+        run: |
+          sudo pkill -f "gst-launch-1.0" || true
+          for i in $(seq 1 10); do
+            sudo rmmod v4l2loopback 2>/dev/null && break
+            sleep 1
+          done
+          sudo modprobe v4l2loopback devices=2 video_nr=10,11 \
+            card_label="CI Camera A","CI Camera B" exclusive_caps=1,1
+          sudo udevadm settle
+          sudo chmod 666 /dev/video10 /dev/video11
+          sudo nohup gst-launch-1.0 -q videotestsrc pattern=red is-live=true \
+            ! video/x-raw,format=YUY2,width=640,height=480,framerate=30/1 \
+            ! v4l2sink device=/dev/video10 > feeder-a.log 2>&1 &
+          sudo nohup gst-launch-1.0 -q videotestsrc pattern=green is-live=true \
+            ! video/x-raw,width=320,height=240,framerate=15/1 \
+            ! jpegenc ! image/jpeg,width=320,height=240,framerate=15/1 \
+            ! v4l2sink device=/dev/video11 > feeder-b.log 2>&1 &
+          for dev in /dev/video10 /dev/video11; do
+            for i in $(seq 1 30); do
+              if v4l2-ctl -d "$dev" --all 2>/dev/null \
+                  | grep -q "Video Capture"; then
+                break
+              fi
+              sleep 1
+            done
+          done
+          sudo chmod 666 /dev/video10 /dev/video11
+          for dev in /dev/video10 /dev/video11; do
+            v4l2-ctl -d "$dev" --all | head -30
+            v4l2-ctl -d "$dev" --list-formats-ext || true
+            v4l2-ctl -d "$dev" --all | grep -q "Video Capture" \
+              || { echo "::error::$dev is not producing frames"; cat feeder-a.log feeder-b.log; exit 1; }
+          done
+      - name: Run the capture format integration test
+        run: |
+          cd example
+          xvfb-run -a flutter test integration_test/capture_format_test.dart \
+            -d linux --dart-define=CAPTURE_FORMAT_TEST_CAMERA=linux-loopback
       - name: Feeder log
         if: always()
-        run: cat feeder.log || true
+        run: cat feeder.log feeder-a.log feeder-b.log || true
 
   # End-to-end image stream check on Windows without a webcam: the plugin is
   # built with a test-only fake camera (solid red YUY2 frames at 15, 30 or 60
@@ -332,7 +384,9 @@ jobs:
   # paths, and that yuv420 streams are NV12 with BT.601 red in both ranges. A
   # second test measures the rate MediaSettings.fps delivers, and that
   # CameraDesktopSettings.fixedFrameRate turns the fake camera's auto exposure
-  # priority off, is reported held, and is set back at dispose.
+  # priority off, is reported held, and is set back at dispose. A third lists
+  # the fake camera's capture formats (YUY2 and NV12, in three sizes) and
+  # captures in the ones CameraDesktopSettings.captureFormat selects.
   test-windows-stream-e2e:
     runs-on: windows-latest
     timeout-minutes: 30
@@ -380,6 +434,14 @@ jobs:
           flutter test integration_test/frame_rate_test.dart \
             -d windows --dart-define=FRAME_RATE_TEST_CAMERA=windows-fake -v 2>&1 \
             | tee ../e2e-fps.log | grep -E "frame-rate|tests passed|failed|Error|Exception"
+      - name: Run the capture format integration test
+        shell: bash
+        run: |
+          set -o pipefail
+          cd example
+          flutter test integration_test/capture_format_test.dart \
+            -d windows --dart-define=CAPTURE_FORMAT_TEST_CAMERA=windows-fake -v 2>&1 \
+            | tee ../e2e-capture-format.log | grep -E "capture-format|tests passed|failed|Error|Exception"
       - name: Check fixedFrameRate set the fake camera's control back
         shell: bash
         run: |
@@ -394,3 +456,4 @@ jobs:
         run: |
           grep -E "camera_desktop/windows|stream-format-test|error C[0-9]|error LNK|warning C[0-9]" e2e.log | tail -120 || true
           grep -E "camera_desktop/windows|yuv420-test|error C[0-9]|error LNK|warning C[0-9]" e2e-yuv420.log | tail -120 || true
+          grep -E "camera_desktop/windows|capture-format|error C[0-9]|error LNK|warning C[0-9]" e2e-capture-format.log | tail -200 || true

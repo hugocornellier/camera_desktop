@@ -11,6 +11,7 @@ add_library(${PLUGIN_NAME} SHARED
   camera_desktop_plugin.cpp
   camera.cpp
   camera_texture.cpp
+  capture_formats.cpp
   device_enumerator.cpp
   image_stream_ffi.cpp
   photo_handler.cpp

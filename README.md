@@ -186,10 +186,23 @@ final active = plugin.activeCaptureFormat(cameraId); // controller.cameraId
   supports the frame rate is used, else the first. The rate falls back as for
   `fps`, and `fixedFrameRate` applies to it.
 - **Encodings** have common names on every platform (`nv12`, `yuy2`, `uyvy`,
-  `mjpeg`); `rawEncoding` is the platform's own code (on macOS the format's
-  media subtype, such as `420v`, `420f` or `yuvs`). `420v` and `420f` are
-  listed as separate `nv12` formats. On macOS a USB camera's MJPEG modes are
-  decoded by the system and listed as `420v`.
+  `mjpeg`); `rawEncoding` is the platform's own code:
+  - macOS: the format's media subtype, such as `420v`, `420f` or `yuvs`.
+    `420v` and `420f` are listed as separate `nv12` formats, and a USB
+    camera's MJPEG modes are decoded by the system and listed as `420v`.
+  - Windows: the Media Foundation subtype, such as `YUY2`, `NV12` or `MJPG`
+    (`RGB32` and the other RGB subtypes by name). Formats are the camera's
+    device media types on its preview stream, grouped by size and encoding,
+    with each frame rate it lists.
+  - Linux: the V4L2 pixel format, such as `YUYV`, `MJPG` or `NV12`. Only the
+    formats the plugin's GStreamer pipeline can capture are listed (raw YUV,
+    RGB and gray formats, and motion JPEG, which it decodes). A camera that
+    lists sizes as a range offers the common sizes within it.
+- **Platforms:** macOS and Windows support it for every camera. On Linux, V4L2
+  cameras do; PipeWire cameras (`pw:` in their name) don't
+  (`supportsCaptureFormatSelection` is false and `activeCaptureFormat` is
+  null). On Linux the camera runs at the requested rate, and frames are
+  delivered at that rate too (`fps` alone drops frames to match).
 - **Capture is not delivery:** the capture encoding is what the camera sends.
   Image stream frames are still BGRA or `yuv420` (with `yuv420Range`), whatever
   the camera captures in.

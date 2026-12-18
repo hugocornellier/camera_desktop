@@ -13,6 +13,7 @@
 #include <thread>
 #include <cstdint>
 
+#include "capture_formats.h"
 #include "device_enumerator.h"
 #include "logging.h"
 
@@ -175,6 +176,11 @@ void CameraDesktopPlugin::HandleMethodCall(
     HandleAvailableCameras(std::move(result));
   } else if (method == "getPlatformCapabilities") {
     HandleGetPlatformCapabilities(std::move(result));
+  } else if (method == "supportsCaptureFormatSelection") {
+    // Every Media Foundation camera lists its device media types.
+    result->Success(flutter::EncodableValue(true));
+  } else if (method == "availableCaptureFormats") {
+    HandleAvailableCaptureFormats(safe_args, std::move(result));
   } else if (method == "create") {
     HandleCreate(safe_args, std::move(result));
   } else if (method == "initialize") {
@@ -259,6 +265,67 @@ void CameraDesktopPlugin::HandleGetPlatformCapabilities(
       {flutter::EncodableValue("supportsVideoBitrateControl"),
        flutter::EncodableValue(true)},
   }));
+}
+
+void CameraDesktopPlugin::HandleAvailableCaptureFormats(
+    const flutter::EncodableMap& args,
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  auto name_it = args.find(flutter::EncodableValue("cameraName"));
+  const std::string* camera_name =
+      name_it == args.end() ? nullptr
+                            : std::get_if<std::string>(&name_it->second);
+  if (!camera_name) {
+    result->Error("invalid_args", "cameraName is required");
+    return;
+  }
+  std::wstring symbolic_link = DeviceEnumerator::FindSymbolicLink(*camera_name);
+  if (symbolic_link.empty()) {
+    result->Error("camera_not_found", "Could not find camera: " + *camera_name);
+    return;
+  }
+
+  // A camera this plugin has open lists what it listed at initialize, since
+  // opening it a second time may fail while it streams.
+  std::vector<capture_format::Format> formats;
+  {
+    std::lock_guard<std::mutex> lk(cameras_mutex_);
+    for (const auto& [id, camera] : cameras_) {
+      if (camera->symbolic_link() != symbolic_link ||
+          camera->IsDisposedOrDisposing()) {
+        continue;
+      }
+      formats = camera->ListedFormats();
+      if (!formats.empty()) break;
+    }
+  }
+  auto respond = [](flutter::MethodResult<flutter::EncodableValue>* r,
+                    const std::vector<capture_format::Format>& list) {
+    flutter::EncodableList out;
+    for (const auto& f : list) {
+      out.push_back(flutter::EncodableValue(capture_formats::FormatToMap(f)));
+    }
+    r->Success(flutter::EncodableValue(out));
+  };
+  if (!formats.empty()) {
+    respond(result.get(), formats);
+    return;
+  }
+
+  auto* raw_result = result.release();
+  std::thread([raw_result, symbolic_link, respond]() {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> r(
+        raw_result);
+    std::vector<capture_format::Format> listed;
+    const HRESULT hr = capture_formats::ListCameraFormats(symbolic_link, &listed);
+    if (FAILED(hr)) {
+      r->Error("capture_format_failed",
+               "Could not list the camera's formats (" + HrToString(hr) + ")");
+    } else {
+      respond(r.get(), listed);
+    }
+    CoUninitialize();
+  }).detach();
 }
 
 void CameraDesktopPlugin::HandleCreate(
@@ -435,11 +502,22 @@ void CameraDesktopPlugin::HandleInitialize(
   auto fixed_it = args.find(flutter::EncodableValue("fixedFrameRate"));
   const bool* fixed_frame_rate =
       fixed_it == args.end() ? nullptr : std::get_if<bool>(&fixed_it->second);
+  // CameraDesktopSettings.captureFormat: exactly this format, or fail.
+  capture_format::Request format_request;
+  auto format_it = args.find(flutter::EncodableValue("captureFormat"));
+  const bool has_format = format_it != args.end() &&
+                          !format_it->second.IsNull();
+  if (has_format &&
+      !capture_formats::ParseRequest(format_it->second, &format_request)) {
+    result->Error("invalid_args", "captureFormat needs a width and height");
+    return;
+  }
   camera->Initialize(std::move(result),
                      pixel_utils::SelectStreamFormat(
                          string_arg("imageFormatGroup"),
                          string_arg("yuv420Range")),
-                     fixed_frame_rate != nullptr && *fixed_frame_rate);
+                     fixed_frame_rate != nullptr && *fixed_frame_rate,
+                     has_format ? &format_request : nullptr);
 }
 
 void CameraDesktopPlugin::HandleTakePicture(

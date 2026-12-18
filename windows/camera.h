@@ -22,6 +22,7 @@
 
 #include "auto_exposure_priority.h"
 #include "camera_texture.h"
+#include "capture_format_chooser.h"
 #include "frame_rate_hold.h"
 #include "pixel_utils.h"
 #include "record_handler.h"
@@ -69,7 +70,13 @@ class Camera : public std::enable_shared_from_this<Camera> {
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result,
       pixel_utils::StreamFormat stream_format =
           pixel_utils::StreamFormat::kBgra,
-      bool fixed_frame_rate = false);
+      bool fixed_frame_rate = false,
+      const capture_format::Request* format_request = nullptr);
+
+  // The formats the camera listed when it was initialized (empty before),
+  // so availableCaptureFormats need not open a camera that is in use.
+  std::vector<capture_format::Format> ListedFormats();
+  const std::wstring& symbolic_link() const { return config_.symbolic_link; }
 
   void TakePicture(
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
@@ -107,7 +114,10 @@ class Camera : public std::enable_shared_from_this<Camera> {
   HRESULT StartPreviewInternal();
 
   void CompleteInit(bool success, const std::string& error,
-                    int width = 0, int height = 0);
+                    int width = 0, int height = 0,
+                    const std::string& error_code = "initialization_failed");
+  // The format |base_preview_media_type_| is, among |formats_|, at its rate.
+  void SetActiveFormatFromPreviewType();
   void FailAllPendingResults(const std::string& error);
 
   // fixedFrameRate: turns off the camera's auto exposure priority so auto
@@ -156,6 +166,20 @@ class Camera : public std::enable_shared_from_this<Camera> {
   int record_width_   = 0;
   int record_height_  = 0;
   int record_fps_     = 0;
+
+  // CameraDesktopSettings.captureFormat (set in Initialize, before the
+  // engine starts), the preview stream's formats, and the one in use with
+  // its rate (-1 when unknown), for the initialize result.
+  bool has_capture_request_ = false;
+  capture_format::Request capture_request_;
+  std::mutex formats_mutex_;
+  std::vector<capture_format::Format> formats_;
+  int active_format_ = -1;
+  double active_fps_ = 0.0;
+  // Set by FindBaseMediaTypes and StartPreviewInternal when a request fails:
+  // the initialize error to report instead of the generic one.
+  std::string init_error_code_;
+  std::string init_error_message_;
 
   // ── Recording ──────────────────────────────────────────────────────────
   std::unique_ptr<RecordHandler> record_handler_;

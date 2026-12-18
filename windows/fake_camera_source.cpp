@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <iterator>
 #include <mutex>
 #include <string>
@@ -40,8 +41,21 @@ constexpr GUID kPinCategoryCapture = {
 // end to end test can measure MediaSettings.fps.
 constexpr UINT32 kSizes[][2] = {{640, 480}, {320, 240}};
 constexpr UINT32 kRates[] = {30, 15, 60};
-constexpr DWORD kTypeCount =
-    static_cast<DWORD>(std::size(kSizes) * std::size(kRates));
+
+// Then 160x120 in YUY2 at 15 and in NV12 at 15 and 30, for the capture
+// format end to end test (CameraDesktopSettings.captureFormat): two
+// encodings of one size, where only the second reaches 30 fps. Presets never
+// select them, since bigger sizes come first.
+struct ExtraType {
+  bool nv12;
+  UINT32 width;
+  UINT32 height;
+  UINT32 fps;
+};
+constexpr ExtraType kExtraTypes[] = {
+    {false, 160, 120, 15}, {true, 160, 120, 15}, {true, 160, 120, 30}};
+constexpr DWORD kTypeCount = static_cast<DWORD>(
+    std::size(kSizes) * std::size(kRates) + std::size(kExtraTypes));
 
 // Pure red (R=255, G=0, B=0) in BT.601 limited-range YCbCr, the way a typical
 // webcam delivers YUY2.
@@ -59,18 +73,27 @@ constexpr BYTE kRedV = 240;
     }                                                                \
   }
 
-HRESULT MakeYuy2Type(UINT32 width, UINT32 height, UINT32 fps,
-                     IMFMediaType** out) {
+// Bytes of one frame: YUY2 packs 2 bytes a pixel, NV12 is a full-size Y
+// plane then a half-height plane of interleaved U and V.
+UINT32 FrameBytes(bool nv12, UINT32 width, UINT32 height) {
+  return nv12 ? width * height * 3 / 2 : width * height * 2;
+}
+
+HRESULT MakeType(bool nv12, UINT32 width, UINT32 height, UINT32 fps,
+                 IMFMediaType** out) {
   ComPtr<IMFMediaType> type;
   RETURN_IF_FAILED(MFCreateMediaType(&type));
   RETURN_IF_FAILED(type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video));
-  RETURN_IF_FAILED(type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_YUY2));
+  RETURN_IF_FAILED(type->SetGUID(
+      MF_MT_SUBTYPE, nv12 ? MFVideoFormat_NV12 : MFVideoFormat_YUY2));
   RETURN_IF_FAILED(
       type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive));
   RETURN_IF_FAILED(type->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE));
   RETURN_IF_FAILED(type->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, TRUE));
-  RETURN_IF_FAILED(type->SetUINT32(MF_MT_SAMPLE_SIZE, width * height * 2));
-  RETURN_IF_FAILED(type->SetUINT32(MF_MT_DEFAULT_STRIDE, width * 2));
+  RETURN_IF_FAILED(
+      type->SetUINT32(MF_MT_SAMPLE_SIZE, FrameBytes(nv12, width, height)));
+  RETURN_IF_FAILED(
+      type->SetUINT32(MF_MT_DEFAULT_STRIDE, nv12 ? width : width * 2));
   RETURN_IF_FAILED(MFSetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, width,
                                       height));
   RETURN_IF_FAILED(MFSetAttributeRatio(type.Get(), MF_MT_FRAME_RATE, fps, 1));
@@ -157,6 +180,7 @@ class FakeCameraStream
   }
   STDMETHODIMP RequestSample(IUnknown* token) override {
     UINT32 width = 0, height = 0;
+    bool nv12 = false;
     LONGLONG duration = 0;
     std::chrono::steady_clock::duration wait{};
     {
@@ -165,6 +189,7 @@ class FakeCameraStream
       if (state_ != MF_STREAM_STATE_RUNNING) return MF_E_INVALIDREQUEST;
       width = width_;
       height = height_;
+      nv12 = nv12_;
       // Pace delivery like a live camera at the selected rate. Frames are
       // due on a fixed schedule from the start, so an occasional late
       // request does not lower the average rate.
@@ -176,16 +201,25 @@ class FakeCameraStream
     }
     if (wait.count() > 0) std::this_thread::sleep_for(wait);
 
-    const DWORD size = width * height * 2;
+    const DWORD size = FrameBytes(nv12, width, height);
     ComPtr<IMFMediaBuffer> buffer;
     RETURN_IF_FAILED(MFCreateMemoryBuffer(size, &buffer));
     BYTE* data = nullptr;
     RETURN_IF_FAILED(buffer->Lock(&data, nullptr, nullptr));
-    for (DWORD i = 0; i + 3 < size; i += 4) {  // Y0 U Y1 V
-      data[i + 0] = kRedY;
-      data[i + 1] = kRedU;
-      data[i + 2] = kRedY;
-      data[i + 3] = kRedV;
+    if (nv12) {
+      const DWORD luma = width * height;
+      std::memset(data, kRedY, luma);
+      for (DWORD i = luma; i + 1 < size; i += 2) {  // U V
+        data[i + 0] = kRedU;
+        data[i + 1] = kRedV;
+      }
+    } else {
+      for (DWORD i = 0; i + 3 < size; i += 4) {  // Y0 U Y1 V
+        data[i + 0] = kRedY;
+        data[i + 1] = kRedU;
+        data[i + 2] = kRedY;
+        data[i + 3] = kRedV;
+      }
     }
     buffer->Unlock();
     RETURN_IF_FAILED(buffer->SetCurrentLength(size));
@@ -203,7 +237,7 @@ class FakeCameraStream
     if (shutdown_) return MF_E_SHUTDOWN;
     if (++frames_ == 1) {
       DebugLog("FakeCamera: first sample delivered (" + std::to_string(width) +
-               "x" + std::to_string(height) + " YUY2)");
+               "x" + std::to_string(height) + (nv12 ? " NV12)" : " YUY2)"));
     }
     return queue_->QueueEventParamUnk(MEMediaSample, GUID_NULL, S_OK,
                                       sample.Get());
@@ -230,6 +264,9 @@ class FakeCameraStream
     if (shutdown_) return MF_E_SHUTDOWN;
     RETURN_IF_FAILED(MFGetAttributeSize(type, MF_MT_FRAME_SIZE, &width_,
                                         &height_));
+    GUID subtype = GUID_NULL;
+    RETURN_IF_FAILED(type->GetGUID(MF_MT_SUBTYPE, &subtype));
+    nv12_ = subtype == MFVideoFormat_NV12;
     UINT32 num = 0, den = 0;
     RETURN_IF_FAILED(MFGetAttributeRatio(type, MF_MT_FRAME_RATE, &num, &den));
     if (num == 0 || den == 0) return MF_E_INVALIDMEDIATYPE;
@@ -240,7 +277,8 @@ class FakeCameraStream
     state_ = MF_STREAM_STATE_RUNNING;
     next_frame_ = std::chrono::steady_clock::now();
     DebugLog("FakeCamera: stream started " + std::to_string(width_) + "x" +
-             std::to_string(height_) + " at " + std::to_string(num) + "/" +
+             std::to_string(height_) + (nv12_ ? " NV12" : " YUY2") + " at " +
+             std::to_string(num) + "/" +
              std::to_string(den) + " fps");
     return queue_->QueueEventParamVar(MEStreamStarted, GUID_NULL, S_OK,
                                       nullptr);
@@ -272,6 +310,7 @@ class FakeCameraStream
   MF_STREAM_STATE state_ = MF_STREAM_STATE_STOPPED;
   UINT32 width_ = 0;
   UINT32 height_ = 0;
+  bool nv12_ = false;
   std::chrono::steady_clock::time_point next_frame_{};
   std::chrono::steady_clock::duration frame_interval_{};
   LONGLONG frame_duration_100ns_ = 0;
@@ -324,9 +363,16 @@ class FakeCameraSource
     DWORD n = 0;
     for (const auto& size : kSizes) {
       for (UINT32 rate : kRates) {
-        if (SUCCEEDED(hr)) hr = MakeYuy2Type(size[0], size[1], rate, &types[n]);
+        if (SUCCEEDED(hr)) hr = MakeType(false, size[0], size[1], rate, &types[n]);
         ++n;
       }
+    }
+    for (const ExtraType& extra : kExtraTypes) {
+      if (SUCCEEDED(hr)) {
+        hr = MakeType(extra.nv12, extra.width, extra.height, extra.fps,
+                      &types[n]);
+      }
+      ++n;
     }
     ComPtr<IMFStreamDescriptor> descriptor;
     if (SUCCEEDED(hr)) {

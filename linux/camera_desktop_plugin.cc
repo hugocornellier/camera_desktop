@@ -10,6 +10,7 @@
 #include <cstdint>
 
 #include "camera.h"
+#include "capture_formats.h"
 #include "device_enumerator.h"
 #include "pipewire_portal.h"
 
@@ -98,6 +99,88 @@ static void handle_get_platform_capabilities(FlMethodCall* method_call) {
   fl_method_call_respond_success(method_call, result, nullptr);
 }
 
+// The device path in a camera name: "Friendly Name (/dev/videoN)" or
+// "Friendly Name (pw:42)" gives the part in parentheses; a name without
+// them is taken as the path itself.
+static std::string device_path_of(const char* camera_name) {
+  std::string name_str(camera_name);
+  size_t paren_start = name_str.rfind('(');
+  size_t paren_end = name_str.rfind(')');
+  if (paren_start != std::string::npos && paren_end != std::string::npos &&
+      paren_end > paren_start) {
+    return name_str.substr(paren_start + 1, paren_end - paren_start - 1);
+  }
+  g_info("[camera_desktop] No parentheses found in camera name '%s',"
+         " using full name as device path", camera_name);
+  return name_str;
+}
+
+// The cameraName argument's V4L2 device path, or empty (responding with an
+// error) when it has none. A PipeWire camera has none: its capture path
+// can't select formats.
+static std::string v4l2_device_of(FlMethodCall* method_call,
+                                  bool respond_error) {
+  FlValue* args = fl_method_call_get_args(method_call);
+  FlValue* name = args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP
+                      ? fl_value_lookup_string(args, "cameraName")
+                      : nullptr;
+  if (name == nullptr || fl_value_get_type(name) != FL_VALUE_TYPE_STRING) {
+    if (respond_error) {
+      g_autoptr(FlValue) details = fl_value_new_null();
+      fl_method_call_respond_error(method_call, "invalid_args",
+                                   "cameraName is required", details, nullptr);
+    }
+    return "";
+  }
+  std::string path = device_path_of(fl_value_get_string(name));
+  if (path.rfind("/dev/", 0) != 0) {
+    if (respond_error) {
+      g_autoptr(FlValue) details = fl_value_new_null();
+      fl_method_call_respond_error(
+          method_call, "capture_format_unsupported",
+          "Only V4L2 cameras can list capture formats", details, nullptr);
+    }
+    return "";
+  }
+  return path;
+}
+
+static void handle_supports_capture_format_selection(
+    FlMethodCall* method_call) {
+  const bool v4l2 = !v4l2_device_of(method_call, false).empty();
+  g_autoptr(FlValue) result = fl_value_new_bool(v4l2);
+  fl_method_call_respond_success(method_call, result, nullptr);
+}
+
+static void handle_available_capture_formats(CameraDesktopPlugin* self,
+                                             FlMethodCall* method_call) {
+  const std::string path = v4l2_device_of(method_call, true);
+  if (path.empty()) return;
+  // A camera this plugin has open lists what it listed at initialize.
+  std::vector<capture_format::Format> formats;
+  for (const auto& entry : self->data->cameras) {
+    const Camera& camera = *entry.second;
+    if (camera.config().device_path == path &&
+        !camera.listed_formats().empty()) {
+      formats = camera.listed_formats();
+      break;
+    }
+  }
+  if (formats.empty() &&
+      !capture_formats::ListDeviceFormats(path, &formats)) {
+    g_autoptr(FlValue) details = fl_value_new_null();
+    fl_method_call_respond_error(method_call, "camera_not_found",
+                                 ("Could not open camera " + path).c_str(),
+                                 details, nullptr);
+    return;
+  }
+  g_autoptr(FlValue) result = fl_value_new_list();
+  for (const auto& f : formats) {
+    fl_value_append_take(result, capture_formats::FormatToValue(f));
+  }
+  fl_method_call_respond_success(method_call, result, nullptr);
+}
+
 static void handle_create(CameraDesktopPlugin* self,
                           FlMethodCall* method_call) {
   FlValue* args = fl_method_call_get_args(method_call);
@@ -109,11 +192,14 @@ static void handle_create(CameraDesktopPlugin* self,
   bool enable_audio = audio_val ? fl_value_get_bool(audio_val) : false;
 
   int target_fps = 30;
+  bool fps_passed = false;
   FlValue* fps_val = fl_value_lookup_string(args, "fps");
   if (fps_val && fl_value_get_type(fps_val) == FL_VALUE_TYPE_INT) {
     target_fps = fl_value_get_int(fps_val);
+    fps_passed = true;
   } else if (fps_val && fl_value_get_type(fps_val) == FL_VALUE_TYPE_FLOAT) {
     target_fps = static_cast<int>(fl_value_get_float(fps_val));
+    fps_passed = true;
   }
   if (target_fps < 5) {
     g_info("[camera_desktop] fps %d clamped to minimum 5", target_fps);
@@ -154,20 +240,7 @@ static void handle_create(CameraDesktopPlugin* self,
   }
 
   // Extract device path from the camera name.
-  // Format: "Friendly Name (/dev/videoN)", extract the path in parentheses.
-  std::string name_str(camera_name);
-  std::string device_path;
-  size_t paren_start = name_str.rfind('(');
-  size_t paren_end = name_str.rfind(')');
-  if (paren_start != std::string::npos && paren_end != std::string::npos &&
-      paren_end > paren_start) {
-    device_path = name_str.substr(paren_start + 1, paren_end - paren_start - 1);
-  } else {
-    // Fallback: treat the whole name as a device path.
-    g_info("[camera_desktop] No parentheses found in camera name '%s',"
-           " using full name as device path", camera_name);
-    device_path = name_str;
-  }
+  std::string device_path = device_path_of(camera_name);
 
   // Detect backend from device path prefix.
   CameraBackend backend = CameraBackend::kV4L2;
@@ -198,6 +271,7 @@ static void handle_create(CameraDesktopPlugin* self,
   config.target_width = selected.width;
   config.target_height = selected.height;
   config.target_fps = target_fps > 0 ? target_fps : selected.max_fps;
+  config.requested_fps = fps_passed ? config.target_fps : 0.0;
   config.target_bitrate = target_bitrate;
   config.audio_bitrate = audio_bitrate;
   config.backend = backend;
@@ -374,6 +448,10 @@ static void camera_desktop_plugin_handle_method_call(
     handle_available_cameras(self, method_call);
   } else if (strcmp(method, "getPlatformCapabilities") == 0) {
     handle_get_platform_capabilities(method_call);
+  } else if (strcmp(method, "supportsCaptureFormatSelection") == 0) {
+    handle_supports_capture_format_selection(method_call);
+  } else if (strcmp(method, "availableCaptureFormats") == 0) {
+    handle_available_capture_formats(self, method_call);
   } else if (strcmp(method, "create") == 0) {
     handle_create(self, method_call);
   } else if (strcmp(method, "initialize") == 0) {

@@ -1,4 +1,5 @@
 #include "camera.h"
+#include "capture_formats.h"
 #include "photo_handler.h"
 #include "pixel_utils.h"
 
@@ -10,8 +11,10 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -147,6 +150,76 @@ void Camera::Initialize(FlMethodCall* method_call) {
           v != nullptr && fl_value_get_type(v) == FL_VALUE_TYPE_BOOL &&
           fl_value_get_bool(v);
     }
+
+    // CameraDesktopSettings.captureFormat: exactly this format, or fail.
+    has_capture_request_ = false;
+    capture_request_ = capture_format::Request();
+    FlValue* format = nullptr;
+    if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+      format = fl_value_lookup_string(args, "captureFormat");
+      if (format != nullptr && fl_value_get_type(format) == FL_VALUE_TYPE_NULL) {
+        format = nullptr;
+      }
+    }
+    const char* format_error_code = nullptr;
+    std::string format_error;
+    if (format != nullptr &&
+        !capture_formats::ParseRequest(format, &capture_request_)) {
+      format_error_code = "invalid_args";
+      format_error = "captureFormat needs a width and height";
+    } else if (format != nullptr &&
+               config_.backend != CameraBackend::kV4L2) {
+      format_error_code = "capture_format_unsupported";
+      format_error = "A PipeWire camera can't select a capture format";
+    }
+    has_capture_request_ = format != nullptr && format_error_code == nullptr;
+
+    formats_.clear();
+    if (config_.backend == CameraBackend::kV4L2) {
+      capture_formats::ListDeviceFormats(config_.device_path, &formats_);
+    }
+    requested_format_ = -1;
+    run_width_ = config_.target_width;
+    run_height_ = config_.target_height;
+    run_fps_ = config_.target_fps;
+    if (has_capture_request_) {
+      const capture_format::Request& req = capture_request_;
+      const double rate =
+          req.frame_rate > 0.0 ? req.frame_rate : config_.requested_fps;
+      requested_format_ = capture_format::RequestedFormat(formats_, req, rate);
+      if (requested_format_ < 0) {
+        format_error_code = "capture_format_unavailable";
+        format_error = "The camera has no " +
+                       (req.raw.empty()
+                            ? (req.encoding.empty() ? std::string("any")
+                                                    : req.encoding)
+                            : req.raw) +
+                       " " + std::to_string(req.width) + "x" +
+                       std::to_string(req.height) + " capture format";
+      } else {
+        const capture_format::Format& f =
+            formats_[static_cast<size_t>(requested_format_)];
+        run_width_ = static_cast<int>(f.width);
+        run_height_ = static_cast<int>(f.height);
+        const double fps = capture_format::RunRate(f, rate);
+        // A format that lists no rate runs at the rate the camera picks;
+        // the pipeline then keeps the preset's target rate.
+        if (fps > 0.0) run_fps_ = fps;
+        g_info("[camera_desktop] Camera %d: requested %s %ux%u at %.2f fps: "
+               "%s at %.2f fps",
+               camera_id_,
+               req.raw.empty() ? req.encoding.c_str() : req.raw.c_str(),
+               req.width, req.height, rate, f.raw.c_str(), fps);
+      }
+    }
+    if (format_error_code != nullptr) {
+      g_info("[camera_desktop] Camera %d: %s", camera_id_,
+             format_error.c_str());
+      g_autoptr(FlValue) details = fl_value_new_null();
+      fl_method_call_respond_error(method_call, format_error_code,
+                                   format_error.c_str(), details, nullptr);
+      return;
+    }
   }
 
   state_.store(CameraState::kInitializing);
@@ -202,21 +275,21 @@ bool Camera::BuildPipeline(GError** error) {
   // videoscale/videorate let v4l2src negotiate a native mode (e.g. MJPEG or a
   // lower YUYV resolution) instead of failing not-negotiated when the device
   // cannot output the target size/fps in uncompressed YUV (common on USB cams).
-  const int w = config_.target_width;
-  const int h = config_.target_height;
-  const int fps = config_.target_fps;
+  const int w = run_width_;
+  const int h = run_height_;
+  const std::string rate = capture_formats::RateFraction(run_fps_);
 
   gchar preview_tail[512];
   g_snprintf(
       preview_tail, sizeof(preview_tail),
       "! videoflip name=flip method=horizontal-flip "
       "! videoscale ! videorate "
-      "! video/x-raw,format=RGBA,width=%d,height=%d,framerate=%d/1 "
+      "! video/x-raw,format=RGBA,width=%d,height=%d,framerate=%s "
       "! tee name=t "
       "t. ! queue name=preview_queue ! "
       "appsink name=sink emit-signals=true max-buffers=2 drop=true "
       "sync=false",
-      w, h, fps);
+      w, h, rate.c_str());
 
   gchar* pipeline_str = nullptr;
 
@@ -228,6 +301,18 @@ bool Camera::BuildPipeline(GError** error) {
         "! videoconvert "
         "%s",
         config_.pw_fd, pw_node_id.c_str(), preview_tail);
+  } else if (has_capture_request_) {
+    // CameraDesktopSettings.captureFormat: v4l2src captures exactly the
+    // requested format at the chosen rate, so frames arrive at its size.
+    bool jpeg = false;
+    const std::string caps = capture_formats::SourceCaps(
+        formats_[static_cast<size_t>(requested_format_)], run_fps_, &jpeg);
+    pipeline_str = g_strdup_printf("v4l2src name=src device=%s "
+                                   "! %s %s"
+                                   "! videoconvert "
+                                   "%s",
+                                   config_.device_path.c_str(), caps.c_str(),
+                                   jpeg ? "! jpegdec " : "", preview_tail);
   } else {
     // V4L2: prefer MJPEG at the target size when the device actually supports
     // it (native 720p/1080p on many USB cameras, and the only way some can
@@ -243,13 +328,13 @@ bool Camera::BuildPipeline(GError** error) {
     // and adapts it to the target via videoscale/videorate.
     if (DeviceEnumerator::SupportsMjpeg(config_.device_path, w, h)) {
       pipeline_str = g_strdup_printf(
-          "v4l2src device=%s "
+          "v4l2src name=src device=%s "
           "! image/jpeg,width=%d,height=%d "
           "! jpegdec ! videoconvert "
           "%s",
           config_.device_path.c_str(), w, h, preview_tail);
     } else {
-      pipeline_str = g_strdup_printf("v4l2src device=%s "
+      pipeline_str = g_strdup_printf("v4l2src name=src device=%s "
                                      "! videoconvert "
                                      "%s",
                                      config_.device_path.c_str(), preview_tail);
@@ -363,7 +448,29 @@ void Camera::ReleaseFrameRate() {
          hold.original);
 }
 
-void Camera::RespondToPendingInit(bool success, const char* error_message) {
+FlValue* Camera::ActiveCaptureFormat() {
+  if (!pipeline_ || formats_.empty()) return nullptr;
+  GstElement* src = gst_bin_get_by_name(GST_BIN(pipeline_), "src");
+  if (!src) return nullptr;
+  GstPad* pad = gst_element_get_static_pad(src, "src");
+  GstCaps* caps = pad ? gst_pad_get_current_caps(pad) : nullptr;
+  double fps = 0.0;
+  int index = capture_formats::FormatOfCaps(caps, formats_, &fps);
+  if (caps) gst_caps_unref(caps);
+  if (pad) gst_object_unref(pad);
+  gst_object_unref(src);
+  if (index < 0 && requested_format_ >= 0) {
+    // The requested format is what the source caps pinned.
+    index = requested_format_;
+    fps = run_fps_;
+  }
+  if (index < 0) return nullptr;
+  return capture_formats::FormatToValue(formats_[static_cast<size_t>(index)],
+                                        fps);
+}
+
+void Camera::RespondToPendingInit(bool success, const char* error_message,
+                                  const char* error_code) {
   if (!pending_init_call_) return;
 
   // Cancel the timeout.
@@ -380,10 +487,14 @@ void Camera::RespondToPendingInit(bool success, const char* error_message) {
                              fl_value_new_float((double)actual_height_.load()));
     fl_value_set_string_take(result, "frameRateFixed",
                              fl_value_new_bool(frame_rate_hold_.held));
+    // The format the camera captures in (activeCaptureFormat), whether the
+    // preset or CameraDesktopSettings.captureFormat selected it.
+    FlValue* active = ActiveCaptureFormat();
+    if (active) fl_value_set_string_take(result, "captureFormat", active);
     fl_method_call_respond_success(pending_init_call_, result, nullptr);
   } else {
     g_autoptr(FlValue) details = fl_value_new_null();
-    fl_method_call_respond_error(pending_init_call_, "initialization_failed",
+    fl_method_call_respond_error(pending_init_call_, error_code,
                                  error_message ? error_message : "Unknown error",
                                  details, nullptr);
   }
@@ -661,7 +772,11 @@ gboolean Camera::OnBusMessage(GstBus* bus, GstMessage* msg,
       // C-2: load state_ atomically.
       CameraState s = self->state_.load();
       if (s == CameraState::kInitializing) {
-        self->RespondToPendingInit(false, err->message);
+        // With a requested format, the camera refused it.
+        self->RespondToPendingInit(false, err->message,
+                                   self->has_capture_request_
+                                       ? "capture_format_failed"
+                                       : "initialization_failed");
         self->state_.store(CameraState::kCreated);
       } else if (s == CameraState::kRunning || s == CameraState::kPaused) {
         self->SendError(err->message);
@@ -809,7 +924,8 @@ void Camera::StartVideoRecording(FlMethodCall* method_call) {
     // GStreamer streaming thread on first frame.
     if (!record_handler_->Setup(pipeline_, tee_,
                                 actual_width_.load(), actual_height_.load(),
-                                config_.target_fps,
+                                std::max(1, static_cast<int>(
+                                                std::lround(run_fps_))),
                                 config_.target_bitrate,
                                 config_.audio_bitrate,
                                 config_.enable_audio, &error)) {
