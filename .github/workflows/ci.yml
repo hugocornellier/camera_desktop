@@ -467,7 +467,7 @@ jobs:
           cd example
           flutter test integration_test/preset_size_test.dart \
             -d windows --dart-define=PRESET_SIZE_TEST_CAMERA=windows-fake-large -v 2>&1 \
-            | tee ../e2e-preset-size.log | grep -E "preset-size|tests passed|failed|Error|Exception"
+            | tee ../e2e-preset-size.log | grep -E "preset-size|tests? passed|failed|Error|Exception"
       - name: Plugin and fake camera log
         if: always()
         shell: bash
