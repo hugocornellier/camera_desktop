@@ -82,6 +82,39 @@ void main() {
     return counted / (watch.elapsedMicroseconds / 1e6);
   }
 
+  /// Streams [cameraId] for [windows] one-second windows after a 1.5 s
+  /// warm-up and returns the median of the windows' frame counts: the rate
+  /// the camera runs at, with a one-off stall of a busy CI runner (half a
+  /// second without frames now and then) left out.
+  Future<double> steadyRate(int cameraId, {int windows = 5}) async {
+    final warmUp = Stopwatch();
+    final watch = Stopwatch();
+    final counts = List<int>.filled(windows, 0);
+    final done = Completer<void>();
+    final sub = plugin.onStreamedFrameAvailable(cameraId).listen((_) {
+      if (!warmUp.isRunning && !watch.isRunning) warmUp.start();
+      if (warmUp.isRunning && warmUp.elapsedMilliseconds >= 1500) {
+        warmUp.stop();
+        watch.start();
+        return;
+      }
+      if (!watch.isRunning) return;
+      final window = watch.elapsedMicroseconds ~/ 1000000;
+      if (window < windows) {
+        counts[window]++;
+      } else if (!done.isCompleted) {
+        done.complete();
+      }
+    });
+    try {
+      await done.future.timeout(Duration(seconds: windows + 30));
+    } finally {
+      await sub.cancel();
+    }
+    final sorted = [...counts]..sort();
+    return sorted[windows ~/ 2].toDouble();
+  }
+
   /// Creates a camera with [fps] (null: not passed), streams it and returns
   /// the delivered rate.
   Future<double> deliveredRate(
@@ -207,7 +240,7 @@ void main() {
           expect(plugin.isFrameRateFixed(cameraId), isNull);
           await plugin.initializeCamera(cameraId);
           final held = plugin.isFrameRateFixed(cameraId);
-          final delivered = await measure(cameraId);
+          final delivered = await steadyRate(cameraId);
           // ignore: avoid_print
           print(
             '[frame-rate] ${camera.name}: fixedFrameRate $fixed, '
