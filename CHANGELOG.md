@@ -2,7 +2,7 @@
 
 * macOS: `CameraDesktopSettings(fixedFrameRate: true)` holds a camera's frame rate in dim light, where it would otherwise slow down to expose longer (for example from 30 to 15 fps); frames get darker instead. It holds `fps`, or the format's rate when `fps` isn't passed. `CameraDesktopPlugin.isFrameRateFixed(cameraId)` reports whether the rate is held: true for built-in cameras and Continuity Camera, false for external USB cameras, whose own auto exposure macOS can't control. Off by default, so existing apps are not affected.
 * Linux and Windows: `fixedFrameRate` turns off the camera's auto exposure priority, the UVC control most USB webcams have (`V4L2_CID_EXPOSURE_AUTO_PRIORITY` on Linux, `KSPROPERTY_CAMERACONTROL_AUTO_EXPOSURE_PRIORITY` on Windows), so auto exposure can't lower the frame rate, and sets it back when the camera is disposed. `isFrameRateFixed` is true when the camera has the control and it reads back off; false for cameras without it (many virtual cameras) and for PipeWire cameras on Linux, which still open as before.
-* Tests: native unit tests for the Linux and Windows control logic, and the Windows CI fake camera now has the control, so CI checks that it is turned off, reported held and set back.
+* Tests: native unit tests for the Linux and Windows control logic. The `fixedFrameRate` integration test now also runs on the Linux and Windows CI cameras: the v4l2loopback camera has no such control and is reported not held, and the Windows fake camera now has it, so CI checks that it is turned off, reported held and set back.
 
 ## 2.3.0
 
