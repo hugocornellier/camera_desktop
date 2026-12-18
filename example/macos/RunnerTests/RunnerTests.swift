@@ -934,3 +934,101 @@ class FixedFrameRateTests: XCTestCase {
       isExternal: false, minFrameDuration: .invalid, maxFrameDuration: .invalid))
   }
 }
+
+/// CameraDesktopSettings.captureFormat: choosing a camera's format
+/// (CaptureFormatChooser).
+class CaptureFormatChooserTests: XCTestCase {
+  typealias C = CaptureFormatChooser.Candidate
+  typealias R = CaptureFormatChooser.Request
+
+  /// A camera's formats, in its own order: two encodings at 1920x1080 (the
+  /// first without 60 fps), both NV12 ranges at 1280x720, and a format
+  /// without a common name.
+  let formats: [C] = [
+    C(width: 1920, height: 1080, rawEncoding: "yuvs", frameRateRanges: [(30, 30), (15, 15)]),
+    C(width: 1920, height: 1080, rawEncoding: "420v", frameRateRanges: [(60, 60), (30, 30)]),
+    C(width: 1280, height: 720, rawEncoding: "420v", frameRateRanges: [(15, 30)]),
+    C(width: 1280, height: 720, rawEncoding: "420f", frameRateRanges: [(15, 30)]),
+    C(width: 640, height: 480, rawEncoding: "abcd", frameRateRanges: [(30, 30)]),
+  ]
+
+  func choose(_ request: R, frameRate: Double? = nil) -> Int? {
+    CaptureFormatChooser.requestedFormat(formats, request, frameRate: frameRate)
+  }
+
+  func testOnlyTheExactSizeMatches() {
+    XCTAssertNil(choose(R(width: 1920, height: 1088)))
+    XCTAssertNil(choose(R(width: 1080, height: 1920)))
+    XCTAssertNil(choose(R(width: 320, height: 240)))
+    XCTAssertEqual(choose(R(width: 640, height: 480)), 4)
+  }
+
+  func testTiesGoToTheFirstThatReachesTheRateElseTheFirst() {
+    XCTAssertEqual(choose(R(width: 1920, height: 1080)), 0)
+    XCTAssertEqual(choose(R(width: 1920, height: 1080), frameRate: 30), 0)
+    XCTAssertEqual(choose(R(width: 1920, height: 1080), frameRate: 60), 1)
+    // Within 0.01, as cameras report 60.00024 and the like.
+    XCTAssertEqual(choose(R(width: 1920, height: 1080), frameRate: 59.995), 1)
+    // None reaches it: the first.
+    XCTAssertEqual(choose(R(width: 1920, height: 1080), frameRate: 120), 0)
+  }
+
+  func testACommonEncodingMatchesEveryRawCodeForIt() {
+    XCTAssertEqual(choose(R(width: 1920, height: 1080, encoding: "nv12")), 1)
+    XCTAssertEqual(choose(R(width: 1920, height: 1080, encoding: "yuy2")), 0)
+    XCTAssertNil(choose(R(width: 1920, height: 1080, encoding: "mjpeg")))
+    // 420v and 420f are both nv12: the first in the camera's order.
+    XCTAssertEqual(choose(R(width: 1280, height: 720, encoding: "nv12")), 2)
+  }
+
+  func testARawEncodingMatchesExactlyAndWinsOverTheCommonName() {
+    XCTAssertEqual(choose(R(width: 1280, height: 720, rawEncoding: "420f")), 3)
+    XCTAssertEqual(choose(R(width: 1280, height: 720, encoding: "nv12",
+                            rawEncoding: "420f")), 3)
+    XCTAssertEqual(choose(R(width: 640, height: 480, rawEncoding: "abcd")), 4)
+    XCTAssertNil(choose(R(width: 1280, height: 720, encoding: "nv12",
+                          rawEncoding: "yuvs")))
+  }
+
+  func testCommonEncodingNames() {
+    let expected: [String: String?] = [
+      "420v": "nv12", "420f": "nv12", "yuvs": "yuy2", "2vuy": "uyvy",
+      "dmb1": "mjpeg", "jpeg": "mjpeg", "BGRA": nil, "abcd": nil,
+    ]
+    for (raw, name) in expected {
+      XCTAssertEqual(CaptureFormatChooser.encoding(ofRaw: raw), name, raw)
+    }
+  }
+
+  func testFourCC() {
+    XCTAssertEqual(CaptureFormatChooser.fourCC(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange), "420v")
+    XCTAssertEqual(CaptureFormatChooser.fourCC(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange), "420f")
+    XCTAssertEqual(CaptureFormatChooser.fourCC(kCVPixelFormatType_422YpCbCr8_yuvs), "yuvs")
+    XCTAssertEqual(CaptureFormatChooser.fourCC(kCVPixelFormatType_422YpCbCr8), "2vuy")
+  }
+
+  func testRequestsFromDart() {
+    let full = R(map: ["width": 1280, "height": 720, "encoding": "nv12",
+                       "rawEncoding": "420f", "frameRate": 29.97])
+    XCTAssertEqual(full, R(width: 1280, height: 720, encoding: "nv12",
+                           rawEncoding: "420f", frameRate: 29.97))
+    XCTAssertEqual(R(map: ["width": 640, "height": 480]), R(width: 640, height: 480))
+    // A whole-number rate arrives as an Int.
+    XCTAssertEqual(R(map: ["width": 640, "height": 480, "frameRate": 30])?.frameRate, 30)
+    XCTAssertNil(R(map: ["width": 640]))
+    XCTAssertNil(R(map: ["width": 0, "height": 480]))
+    XCTAssertNil(R(map: ["width": "640", "height": 480]))
+  }
+
+  func testListedFormatsAsDartReadsThem() {
+    let nv12 = CaptureFormatChooser.map(formats[1])
+    XCTAssertEqual(nv12["width"] as? Int, 1920)
+    XCTAssertEqual(nv12["height"] as? Int, 1080)
+    XCTAssertEqual(nv12["rawEncoding"] as? String, "420v")
+    XCTAssertEqual(nv12["encoding"] as? String, "nv12")
+    let ranges = nv12["frameRateRanges"] as? [[String: Double]]
+    XCTAssertEqual(ranges ?? [], [["min": 60, "max": 60], ["min": 30, "max": 30]])
+    // No common name: no encoding key.
+    XCTAssertNil(CaptureFormatChooser.map(formats[4])["encoding"])
+  }
+}

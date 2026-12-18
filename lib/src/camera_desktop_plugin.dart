@@ -8,6 +8,7 @@ import 'package:flutter/widgets.dart';
 import 'package:stream_transform/stream_transform.dart';
 
 import 'camera_settings.dart';
+import 'capture_format.dart';
 import 'image_stream_ffi.dart';
 
 /// Desktop implementation of [CameraPlatform].
@@ -98,6 +99,9 @@ class CameraDesktopPlugin extends CameraPlatform {
   /// Whether each initialized camera holds its frame rate.
   final Map<int, bool> _frameRateFixed = {};
 
+  /// The format each initialized camera captures in, where reported.
+  final Map<int, CameraDesktopActiveCaptureFormat> _activeCaptureFormats = {};
+
   /// Sets [camera]'s settings beyond the `camera` API (null: the defaults).
   /// They apply when the camera is next initialized, including by a
   /// `CameraController`, which creates and initializes a camera in one call.
@@ -124,6 +128,50 @@ class CameraDesktopPlugin extends CameraPlatform {
   /// when the camera or platform can't; null before the camera is
   /// initialized. With a `CameraController`, pass its `cameraId`.
   bool? isFrameRateFixed(int cameraId) => _frameRateFixed[cameraId];
+
+  /// Whether [camera] can list and select capture formats
+  /// ([availableCaptureFormats], [CameraDesktopSettings.captureFormat]):
+  /// true on macOS; false where the camera's capture path can't, or the
+  /// platform doesn't implement it.
+  Future<bool> supportsCaptureFormatSelection(CameraDescription camera) =>
+      _supportsCaptureFormatSelection(camera.name);
+
+  Future<bool> _supportsCaptureFormatSelection(String cameraName) async {
+    try {
+      return await _channel.invokeMethod<bool>(
+            'supportsCaptureFormatSelection',
+            {'cameraName': cameraName},
+          ) ??
+          false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  /// The formats [camera] can capture in, in the camera's own order, for
+  /// [CameraDesktopSettings.captureFormat]. Empty when
+  /// [supportsCaptureFormatSelection] is false.
+  Future<List<CameraDesktopCaptureFormat>> availableCaptureFormats(
+    CameraDescription camera,
+  ) async {
+    if (!await supportsCaptureFormatSelection(camera)) return const [];
+    try {
+      final result = await _channel.invokeListMethod<Map<Object?, Object?>>(
+        'availableCaptureFormats',
+        {'cameraName': camera.name},
+      );
+      return [...?result?.map(CameraDesktopCaptureFormat.fromMap)];
+    } on PlatformException catch (e) {
+      throw CameraException(e.code, e.message);
+    }
+  }
+
+  /// The format [cameraId] captures in, whether its resolution preset or its
+  /// [CameraDesktopSettings.captureFormat] selected it; null before the
+  /// camera is initialized, and where the platform doesn't report it. With a
+  /// `CameraController`, pass its `cameraId`.
+  CameraDesktopActiveCaptureFormat? activeCaptureFormat(int cameraId) =>
+      _activeCaptureFormats[cameraId];
 
   /// Broadcast stream for all camera events, filtered by cameraId downstream.
   final StreamController<CameraEvent> _eventStreamController =
@@ -333,7 +381,16 @@ class CameraDesktopPlugin extends CameraPlatform {
     final settings = _settings[_cameraNames[cameraId]];
     final fullRange = settings?.yuv420Range == CameraDesktopYuvRange.full;
     final fixedFrameRate = settings?.fixedFrameRate ?? false;
+    final captureFormat = settings?.captureFormat;
     try {
+      // Exact or fail: a request is never silently replaced by the preset.
+      if (captureFormat != null &&
+          !await _supportsCaptureFormatSelection(_cameraNames[cameraId]!)) {
+        throw PlatformException(
+          code: 'capture_format_unsupported',
+          message: 'This camera or platform cannot select capture formats',
+        );
+      }
       final result = await _channel.invokeMapMethod<String, dynamic>(
         'initialize',
         {
@@ -342,8 +399,17 @@ class CameraDesktopPlugin extends CameraPlatform {
           // only when not the default
           if (fullRange) 'yuv420Range': 'full',
           if (fixedFrameRate) 'fixedFrameRate': true,
+          if (captureFormat != null) 'captureFormat': captureFormat.toMap(),
         },
       );
+      final active = CameraDesktopActiveCaptureFormat.fromMap(
+        result?['captureFormat'] as Map<Object?, Object?>?,
+      );
+      if (active == null) {
+        _activeCaptureFormats.remove(cameraId);
+      } else {
+        _activeCaptureFormats[cameraId] = active;
+      }
       // Platforms that can't hold the rate don't report it.
       _frameRateFixed[cameraId] = result?['frameRateFixed'] == true;
       if (fullRange && imageFormatGroup == ImageFormatGroup.yuv420) {
@@ -393,6 +459,7 @@ class CameraDesktopPlugin extends CameraPlatform {
       _cameraNames.remove(cameraId);
       _fullRangeCameras.remove(cameraId);
       _frameRateFixed.remove(cameraId);
+      _activeCaptureFormats.remove(cameraId);
       final imageController = _imageStreamControllers.remove(cameraId);
       if (imageController != null && !imageController.isClosed) {
         imageController.close();

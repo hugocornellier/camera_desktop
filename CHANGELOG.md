@@ -1,3 +1,7 @@
+## 2.5.0
+
+* macOS: choose a camera's capture format (#16). `CameraDesktopPlugin.availableCaptureFormats(camera)` lists the formats a camera offers (size, encoding and frame rates), and `CameraDesktopSettings(captureFormat: CameraDesktopCaptureFormatRequest(...))` captures in exactly the one requested instead of the resolution preset's, with frames delivered at its size. Encodings have common names on every platform (`CameraDesktopCaptureEncoding`: `nv12`, `yuy2`, `uyvy`, `mjpeg`) plus the platform's raw code. A request the camera can't meet fails with `capture_format_unavailable`, and `capture_format_unsupported` where formats can't be selected (`supportsCaptureFormatSelection(camera)`). `activeCaptureFormat(cameraId)` reports the format an initialized camera captures in, whether chosen by the preset or a request. Without a request, presets select formats as before.
+
 ## 2.4.0
 
 * macOS: `CameraDesktopSettings(fixedFrameRate: true)` holds a camera's frame rate in dim light, where it would otherwise slow down to expose longer (for example from 30 to 15 fps); frames get darker instead. It holds `fps`, or the format's rate when `fps` isn't passed. `CameraDesktopPlugin.isFrameRateFixed(cameraId)` reports whether the rate is held: true for built-in cameras and Continuity Camera, false for external USB cameras, whose own auto exposure macOS can't control. Off by default, so existing apps are not affected (#25, thanks @travishaagen).

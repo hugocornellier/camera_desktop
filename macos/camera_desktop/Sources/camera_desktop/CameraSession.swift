@@ -67,6 +67,8 @@ class CameraSession: NSObject {
     /// Whether the rate is held, checked at the first frame and reported to
     /// Dart with it.
     private var frameRateFixed = false
+    /// The capture format the app asked for (`CameraDesktopSettings.captureFormat`).
+    private var captureFormatRequest: CaptureFormatChooser.Request?
 
     struct CameraConfig {
         let deviceId: String
@@ -121,9 +123,11 @@ class CameraSession: NSObject {
     /// rate in dim light (see `applyFrameRate`).
     func initialize(pixelFormat: OSType = kCVPixelFormatType_32BGRA,
                     fixedFrameRate: Bool = false,
+                    captureFormat: CaptureFormatChooser.Request? = nil,
                     result: @escaping FlutterResult) {
         self.pixelFormat = pixelFormat
         self.fixedFrameRateRequested = fixedFrameRate
+        self.captureFormatRequest = captureFormat
         AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
             guard let self = self else { return }
             if !granted {
@@ -173,6 +177,12 @@ class CameraSession: NSObject {
             }
         }
         session.sessionPreset = chosenPreset
+        // An explicit capture format replaces the preset's choice. A small
+        // preset such as .low can throttle a large format's frame rate, and
+        // .high limits none.
+        if captureFormatRequest != nil && session.canSetSessionPreset(.high) {
+            session.sessionPreset = .high
+        }
 
         // Configure device.
         do {
@@ -251,7 +261,44 @@ class CameraSession: NSObject {
         // Select the smallest landscape native format that covers the preset,
         // and ask the output for the preset's exact size where none matches.
         var heldForFormat = false
-        if let target = DeviceEnumerator.targetDimensions(for: chosenPreset) {
+        // The frame rate to run at: the request's, else MediaSettings.fps.
+        let frameRate = captureFormatRequest?.frameRate ?? config.requestedFps
+        if let request = captureFormatRequest {
+            // Exactly the requested format, delivered at its own size.
+            guard let i = CaptureFormatChooser.requestedFormat(
+                device.formats.map(CaptureFormatChooser.candidate), request,
+                frameRate: frameRate) else {
+                let encoding = (request.rawEncoding ?? request.encoding).map { " \($0)" } ?? ""
+                DispatchQueue.main.async {
+                    result(FlutterError(
+                        code: "capture_format_unavailable",
+                        message: "The camera has no \(request.width)x\(request.height)"
+                            + "\(encoding) capture format",
+                        details: nil))
+                }
+                return
+            }
+            do {
+                try device.lockForConfiguration()
+            } catch {
+                let message = error.localizedDescription
+                DispatchQueue.main.async {
+                    result(FlutterError(code: "capture_format_failed",
+                                        message: "Could not configure the camera: \(message)",
+                                        details: nil))
+                }
+                return
+            }
+            let format = device.formats[i]
+            device.activeFormat = format
+            heldForFormat = true
+            let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+            vOutput.videoSettings = [
+                kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
+                kCVPixelBufferWidthKey as String: Int(dims.width),
+                kCVPixelBufferHeightKey as String: Int(dims.height),
+            ]
+        } else if let target = DeviceEnumerator.targetDimensions(for: chosenPreset) {
             let fitting = device.formats.filter {
                 let dims = CMVideoFormatDescriptionGetDimensions($0.formatDescription)
                 return dims.width >= dims.height && dims.width >= target.width && dims.height >= target.height
@@ -275,10 +322,10 @@ class CameraSession: NSObject {
         // Run the camera at the frame rate the app asked for, within the
         // chosen format, and hold it there if asked. Like the format, it must
         // be set with the lock held until the session starts.
-        if config.requestedFps != nil || fixedFrameRateRequested,
+        if frameRate != nil || fixedFrameRateRequested,
            heldForFormat || (try? device.lockForConfiguration()) != nil {
             heldForFormat = true
-            CameraSession.applyFrameRate(config.requestedFps, fixed: fixedFrameRateRequested,
+            CameraSession.applyFrameRate(frameRate, fixed: fixedFrameRateRequested,
                                          to: device)
         }
 
@@ -599,14 +646,18 @@ extension CameraSession: AVCaptureVideoDataOutputSampleBufferDelegate,
             actualWidth = width
             actualHeight = height
 
+            var reply: [String: Any] = [
+                "previewWidth": Double(width),
+                "previewHeight": Double(height),
+                "frameRateFixed": frameRateFixed,
+            ]
+            if let device = videoDevice {
+                reply["captureFormat"] = CaptureFormatChooser.activeMap(device)
+            }
             DispatchQueue.main.async { [weak self] in
                 guard let self = self, let pending = self.pendingInitResult else { return }
                 self.pendingInitResult = nil
-                pending([
-                    "previewWidth": Double(width),
-                    "previewHeight": Double(height),
-                    "frameRateFixed": frameRateFixed,
-                ])
+                pending(reply)
             }
         }
 
