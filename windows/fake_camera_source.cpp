@@ -290,6 +290,25 @@ class FakeCameraStream
 // set it back.
 std::atomic<LONG> g_auto_exposure_priority{1};
 
+// Appends "auto exposure priority set to N" to the file named by
+// CAMERA_DESKTOP_FAKE_CAMERA_CONTROL_LOG, if set, so CI can check the plugin
+// set the control back (the app's stderr doesn't reach `flutter test`).
+void RecordAutoExposurePriority(LONG value) {
+  wchar_t path[MAX_PATH] = {};
+  DWORD n = GetEnvironmentVariableW(L"CAMERA_DESKTOP_FAKE_CAMERA_CONTROL_LOG",
+                                    path, MAX_PATH);
+  if (n == 0 || n >= MAX_PATH) return;
+  HANDLE file = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
+                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return;
+  const std::string line =
+      "auto exposure priority set to " + std::to_string(value) + "\n";
+  DWORD written = 0;
+  WriteFile(file, line.data(), static_cast<DWORD>(line.size()), &written,
+            nullptr);
+  CloseHandle(file);
+}
+
 class FakeCameraSource
     : public RuntimeClass<RuntimeClassFlags<ClassicCom>,
                           ChainInterfaces<IMFMediaSourceEx, IMFMediaSource,
@@ -485,6 +504,7 @@ class FakeCameraSource
       g_auto_exposure_priority.store(control->Value);
       DebugLog("FakeCamera: auto exposure priority set to " +
                std::to_string(control->Value));
+      RecordAutoExposurePriority(control->Value);
       return S_OK;
     }
     return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
