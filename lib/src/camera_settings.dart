@@ -1,5 +1,7 @@
 import 'package:camera_platform_interface/camera_platform_interface.dart';
 
+import 'capture_format.dart';
+
 /// The luma range of `ImageFormatGroup.yuv420` image stream frames.
 enum CameraDesktopYuvRange {
   /// Video range (`420v`): luma 16-235, chroma 16-240. The default, as in
@@ -19,6 +21,7 @@ class CameraDesktopSettings {
   const CameraDesktopSettings({
     this.yuv420Range = CameraDesktopYuvRange.video,
     this.fixedFrameRate = false,
+    this.captureFormat,
   });
 
   /// The luma range of `ImageFormatGroup.yuv420` image stream frames (how
@@ -47,17 +50,30 @@ class CameraDesktopSettings {
   /// that control.
   final bool fixedFrameRate;
 
+  /// The format the camera captures in, instead of the one its resolution
+  /// preset selects; null (the default) keeps the preset's choice.
+  ///
+  /// Exact or fail: initializing the camera throws a `CameraException` with
+  /// code `capture_format_unavailable` when the camera has no such format,
+  /// and `capture_format_unsupported` when the camera or platform can't
+  /// select formats (see [CameraDesktopPlugin.supportsCaptureFormatSelection]).
+  ///
+  /// This is what the camera sends; [yuv420Range] is what image stream frames
+  /// are delivered as, and the two are independent.
+  final CameraDesktopCaptureFormatRequest? captureFormat;
+
   @override
   bool operator ==(Object other) =>
       other is CameraDesktopSettings &&
       other.yuv420Range == yuv420Range &&
-      other.fixedFrameRate == fixedFrameRate;
+      other.fixedFrameRate == fixedFrameRate &&
+      other.captureFormat == captureFormat;
 
   @override
-  int get hashCode => Object.hash(yuv420Range, fixedFrameRate);
+  int get hashCode => Object.hash(yuv420Range, fixedFrameRate, captureFormat);
 
   @override
   String toString() =>
       'CameraDesktopSettings(yuv420Range: ${yuv420Range.name}, '
-      'fixedFrameRate: $fixedFrameRate)';
+      'fixedFrameRate: $fixedFrameRate, captureFormat: $captureFormat)';
 }

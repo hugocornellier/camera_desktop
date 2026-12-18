@@ -67,6 +67,11 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
             handleAvailableCameras(result: result)
         case "getPlatformCapabilities":
             handleGetPlatformCapabilities(result: result)
+        case "supportsCaptureFormatSelection":
+            // Every macOS camera lists its formats (AVCaptureDevice.formats).
+            result(true)
+        case "availableCaptureFormats":
+            handleAvailableCaptureFormats(call: call, result: result)
         case "create":
             handleCreate(call: call, result: result)
         case "initialize":
@@ -116,6 +121,34 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
             }
             DispatchQueue.main.async {
                 result(list)
+            }
+        }
+    }
+
+    /// The formats a camera offers, in its own order
+    /// (`CameraDesktopPlugin.availableCaptureFormats`).
+    private func handleAvailableCaptureFormats(call: FlutterMethodCall,
+                                               result: @escaping FlutterResult) {
+        guard let name = (call.arguments as? [String: Any])?["cameraName"] as? String,
+              let deviceId = DeviceEnumerator.extractDeviceId(from: name) else {
+            result(FlutterError(code: "invalid_camera_name",
+                                message: "Could not extract device ID from camera name",
+                                details: nil))
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let device = AVCaptureDevice.captureDevices(mediaType: .video)
+                .first(where: { $0.uniqueID == deviceId })
+            let formats = device?.formats
+                .map { CaptureFormatChooser.map(CaptureFormatChooser.candidate($0)) }
+            DispatchQueue.main.async {
+                if let formats = formats {
+                    result(formats)
+                } else {
+                    result(FlutterError(code: "no_camera",
+                                        message: "No camera device found for ID: \(deviceId)",
+                                        details: nil))
+                }
             }
         }
     }
@@ -222,8 +255,19 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
         let pixelFormat = CameraSession.pixelFormat(
             forImageFormatGroup: args?["imageFormatGroup"] as? String,
             fullRange: args?["yuv420Range"] as? String == "full")
+        var captureFormat: CaptureFormatChooser.Request?
+        if let map = args?["captureFormat"] as? [String: Any] {
+            guard let request = CaptureFormatChooser.Request(map: map) else {
+                result(FlutterError(code: "invalid_args",
+                                    message: "Malformed captureFormat request: \(map)",
+                                    details: nil))
+                return
+            }
+            captureFormat = request
+        }
         session.initialize(pixelFormat: pixelFormat,
                            fixedFrameRate: args?["fixedFrameRate"] as? Bool ?? false,
+                           captureFormat: captureFormat,
                            result: result)
     }
 

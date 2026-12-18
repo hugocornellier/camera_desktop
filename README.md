@@ -147,6 +147,53 @@ until the camera is unplugged. `isFrameRateFixed` is true when the camera
 has the control and it reads back off, and false for cameras without it (many
 virtual cameras) and for PipeWire cameras on Linux, which still open as usual.
 
+#### Capture formats
+
+A resolution preset picks the camera's capture format for you. To choose one
+yourself (a size, an encoding and a frame rate the camera offers), list the
+camera's formats and request one before the camera is initialized (this also
+works with `CameraController`):
+
+```dart
+final plugin = CameraPlatform.instance as CameraDesktopPlugin;
+if (await plugin.supportsCaptureFormatSelection(camera)) {
+  final formats = await plugin.availableCaptureFormats(camera);
+  // e.g. nv12 (420v) 1920x1080 fps 60, 30; yuy2 (yuvs) 1920x1080 fps 30, ...
+  plugin.setCameraSettings(
+    camera,
+    CameraDesktopSettings(
+      captureFormat: CameraDesktopCaptureFormatRequest(
+        width: 1920,
+        height: 1080,
+        encoding: CameraDesktopCaptureEncoding.yuy2, // optional: any
+        frameRate: 60, // optional: else `fps`, else the format's rate
+      ),
+      // or CameraDesktopCaptureFormatRequest.of(formats[i], frameRate: 60)
+    ),
+  );
+}
+// After initializing: the format the camera captures in, whether chosen by
+// the preset or the request.
+final active = plugin.activeCaptureFormat(cameraId); // controller.cameraId
+```
+
+- **Exact or fail:** the camera captures at exactly that size (and encoding,
+  when given), and frames are delivered at that size, not scaled to the
+  preset. When the camera has no such format, initializing throws a
+  `CameraException` with code `capture_format_unavailable`; where the camera
+  or platform can't select formats, `capture_format_unsupported`.
+- **Ties:** when several formats match, the first in the camera's order that
+  supports the frame rate is used, else the first. The rate falls back as for
+  `fps`, and `fixedFrameRate` applies to it.
+- **Encodings** have common names on every platform (`nv12`, `yuy2`, `uyvy`,
+  `mjpeg`); `rawEncoding` is the platform's own code (on macOS the format's
+  media subtype, such as `420v`, `420f` or `yuvs`). `420v` and `420f` are
+  listed as separate `nv12` formats. On macOS a USB camera's MJPEG modes are
+  decoded by the system and listed as `420v`.
+- **Capture is not delivery:** the capture encoding is what the camera sends.
+  Image stream frames are still BGRA or `yuv420` (with `yuv420Range`), whatever
+  the camera captures in.
+
 ## Platform-Specific Setup
 
 ### Linux
