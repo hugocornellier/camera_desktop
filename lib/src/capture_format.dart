@@ -163,8 +163,8 @@ bool _listEquals<T>(List<T> a, List<T> b) {
 ///
 /// It replaces the resolution preset's choice: the camera captures in a
 /// format of exactly [width] x [height] (and [encoding] or [rawEncoding],
-/// when given), and frames are delivered at that size, not scaled to the
-/// preset. When the camera has no such format, initializing it throws a
+/// when given), and frames are delivered at that size. When the camera has
+/// no such format, initializing it throws a
 /// `CameraException` with code `capture_format_unavailable`; see
 /// [CameraDesktopPlugin.availableCaptureFormats].
 class CameraDesktopCaptureFormatRequest {

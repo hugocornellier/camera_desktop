@@ -40,7 +40,7 @@ enum class CameraState {
 
 struct CameraConfig {
   std::wstring symbolic_link;
-  int  resolution_preset = 4;  // 0=low … 4=max
+  int  resolution_preset = 5;  // ResolutionPreset index: 0=low … 5=max
   bool enable_audio      = false;
   int  target_fps        = 30;   // Recording encoder rate (5 to 60).
   // MediaSettings.fps, the camera's rate; 0 when the app did not pass one.

@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "capture_format_chooser.h"
+
 namespace frame_rate_selection {
 
 // One device media type, as far as the choice is concerned.
@@ -43,11 +45,13 @@ inline double SupportedFrameRate(double requested,
   return below > 0.0 ? below : lowest;
 }
 
-// Index in |modes| of the media type to use, or -1 when none qualifies.
+// Index in |modes| of the media type to use, or -1 when |modes| is empty.
 //
-// The size is the one the preset has always selected: among the modes at
-// most |max_height| high and at least |min_fps|, the first with the biggest
-// size, then the highest rate among those of that size.
+// The size is the one the preset selects by the rule every platform shares
+// (capture_format::PresetMode): among the modes at most |max_height| high
+// and at least |min_fps|, the biggest (tallest, then widest), at its highest
+// rate; else the biggest at most |max_height| high at any rate; else the
+// smallest. Only modes wider than tall count, unless the camera has none.
 //
 // When |requested_fps| <= 0 (MediaSettings.fps not passed) that mode is the
 // answer, unchanged. Otherwise the rate is SupportedFrameRate(requested_fps)
@@ -56,25 +60,14 @@ inline double SupportedFrameRate(double requested,
 // size never changes, only the rate.
 inline int SelectMode(const std::vector<Mode>& modes, uint32_t max_height,
                       double min_fps, double requested_fps) {
-  int best = -1;
-  uint32_t best_w = 0;
-  uint32_t best_h = 0;
-  double best_fps = 0.0;
-  for (size_t i = 0; i < modes.size(); ++i) {
-    const Mode& m = modes[i];
-    if (m.fps <= 0.0 || m.fps < min_fps) continue;
-    if (m.height > max_height) continue;
-    // The comparison the plugin has always used; keep it so presets select
-    // the same modes as before.
-    if (m.width > best_w || m.height > best_h ||
-        (m.width == best_w && m.height == best_h && m.fps > best_fps)) {
-      best = static_cast<int>(i);
-      best_w = m.width;
-      best_h = m.height;
-      best_fps = m.fps;
-    }
-  }
-  if (best < 0 || requested_fps <= 0.0) return best;
+  std::vector<capture_format::SizeRate> sizes;
+  sizes.reserve(modes.size());
+  for (const Mode& m : modes) sizes.push_back({m.width, m.height, m.fps});
+  const int best = capture_format::PresetMode(sizes, max_height, min_fps);
+  if (best < 0) return best;
+  const uint32_t best_w = modes[static_cast<size_t>(best)].width;
+  const uint32_t best_h = modes[static_cast<size_t>(best)].height;
+  if (requested_fps <= 0.0) return best;
 
   std::vector<double> rates;
   for (const Mode& m : modes) {

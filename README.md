@@ -78,22 +78,25 @@ These settings are applied during `initialize()`. To change them you must
 
 #### Resolution presets
 
-The capture size each `ResolutionPreset` selects today:
+Each `ResolutionPreset` selects the same size on Linux, macOS and Windows, as
+the `camera` docs give them:
 
-| Preset | `camera` docs | Linux | macOS | Windows |
-|--------|---------------|-------|-------|---------|
-| `low` | 240p | up to 240p | 320x240 | up to 240p |
-| `medium` | 480p | up to 480p | 640x480 | up to 480p |
-| `high` | 720p | up to 720p | 1280x720 | up to 720p |
-| `veryHigh` | 1080p | up to 1080p | 1280x720 | up to 720p |
-| `ultraHigh` | 2160p | up to 2160p | 1920x1080 | up to 1080p |
-| `max` | highest available | highest available | 1920x1080 | highest available |
+| Preset | Selects |
+|--------|---------|
+| `low` | up to 240p |
+| `medium` | up to 480p |
+| `high` | up to 720p |
+| `veryHigh` | up to 1080p |
+| `ultraHigh` | up to 2160p |
+| `max` | the camera's highest |
 
-On Linux and Windows the preset is a height limit: the camera's largest format
-within it is used. On macOS frames are scaled to the size shown, from the
-smallest camera format that covers it. macOS (`veryHigh`, `ultraHigh`, `max`)
-and Windows (`veryHigh`, `ultraHigh`) differ from the `camera` docs; matching
-them is planned for the next major version (#17).
+The preset is a height limit: the camera's biggest (tallest, then widest)
+format within it that reaches 15 fps is used, at that size's highest frame
+rate. If none reaches 15 fps, the biggest within the limit at any rate; if
+none fits, the camera's smallest. Only formats wider than tall count, unless
+the camera has none. Frames arrive at the format's own size, never scaled. A
+`CameraDesktopSettings.captureFormat` request (see below) replaces the
+preset's choice.
 
 #### Frame rate
 
@@ -178,8 +181,7 @@ final active = plugin.activeCaptureFormat(cameraId); // controller.cameraId
 ```
 
 - **Exact or fail:** the camera captures at exactly that size (and encoding,
-  when given), and frames are delivered at that size, not scaled to the
-  preset. When the camera has no such format, initializing throws a
+  when given), and frames are delivered at that size. When the camera has no such format, initializing throws a
   `CameraException` with code `capture_format_unavailable`; where the camera
   or platform can't select formats, `capture_format_unsupported`.
 - **Ties:** when several formats match, the first in the camera's order that

@@ -17,6 +17,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "ks_control.h"
 #include "logging.h"
@@ -54,8 +55,22 @@ struct ExtraType {
 };
 constexpr ExtraType kExtraTypes[] = {
     {false, 160, 120, 15}, {true, 160, 120, 15}, {true, 160, 120, 30}};
-constexpr DWORD kTypeCount = static_cast<DWORD>(
-    std::size(kSizes) * std::size(kRates) + std::size(kExtraTypes));
+
+// Then, only when CAMERA_DESKTOP_FAKE_CAMERA_LARGE_SIZES=1, NV12 sizes up to
+// 12 MP, unsorted, for the resolution preset end to end test
+// (example/integration_test/preset_size_test.dart): every preset then has a
+// size of its own. 5000x4000 runs below 15 fps, so max skips it for
+// 4000x3000. Off by default, so the other tests see the formats above only.
+constexpr ExtraType kLargeTypes[] = {
+    {true, 1920, 1080, 30}, {true, 5000, 4000, 5}, {true, 3840, 2160, 15},
+    {true, 1280, 720, 30},  {true, 4000, 3000, 15}};
+
+bool LargeSizesEnabled() {
+  wchar_t value[8] = {};
+  const DWORD n = GetEnvironmentVariableW(
+      L"CAMERA_DESKTOP_FAKE_CAMERA_LARGE_SIZES", value, 8);
+  return n == 1 && value[0] == L'1';
+}
 
 // Pure red (R=255, G=0, B=0) in BT.601 limited-range YCbCr, the way a typical
 // webcam delivers YUY2.
@@ -358,25 +373,24 @@ class FakeCameraSource
     std::lock_guard<std::mutex> lk(mu_);
     RETURN_IF_FAILED(MFCreateEventQueue(&queue_));
 
-    IMFMediaType* types[kTypeCount] = {};
-    HRESULT hr = S_OK;
-    DWORD n = 0;
+    std::vector<ExtraType> listed;
     for (const auto& size : kSizes) {
-      for (UINT32 rate : kRates) {
-        if (SUCCEEDED(hr)) hr = MakeType(false, size[0], size[1], rate, &types[n]);
-        ++n;
-      }
+      for (UINT32 rate : kRates) listed.push_back({false, size[0], size[1], rate});
     }
-    for (const ExtraType& extra : kExtraTypes) {
-      if (SUCCEEDED(hr)) {
-        hr = MakeType(extra.nv12, extra.width, extra.height, extra.fps,
-                      &types[n]);
-      }
-      ++n;
+    for (const ExtraType& extra : kExtraTypes) listed.push_back(extra);
+    if (LargeSizesEnabled()) {
+      for (const ExtraType& large : kLargeTypes) listed.push_back(large);
+    }
+    std::vector<IMFMediaType*> types(listed.size(), nullptr);
+    HRESULT hr = S_OK;
+    for (size_t i = 0; i < listed.size() && SUCCEEDED(hr); ++i) {
+      const ExtraType& t = listed[i];
+      hr = MakeType(t.nv12, t.width, t.height, t.fps, &types[i]);
     }
     ComPtr<IMFStreamDescriptor> descriptor;
     if (SUCCEEDED(hr)) {
-      hr = MFCreateStreamDescriptor(0, kTypeCount, types, &descriptor);
+      hr = MFCreateStreamDescriptor(0, static_cast<DWORD>(types.size()),
+                                    types.data(), &descriptor);
     }
     ComPtr<IMFMediaTypeHandler> handler;
     if (SUCCEEDED(hr)) hr = descriptor->GetMediaTypeHandler(&handler);
