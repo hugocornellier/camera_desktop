@@ -5,7 +5,13 @@
 #include <gio/gio.h>
 #include <gst/video/video.h>
 
+#include <fcntl.h>
+#include <linux/videodev2.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
 #include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 
@@ -15,6 +21,51 @@ static const guint kInitTimeoutMs = 8000;
 // delivered. Beyond it frames are dropped, so a stalled main thread cannot
 // accumulate unbounded frame copies.
 static const int kMaxInFlightStreamFrames = 2;
+
+namespace {
+
+int Ioctl(int fd, unsigned long request, void* arg) {
+  int r;
+  do {
+    r = ioctl(fd, request, arg);
+  } while (r == -1 && errno == EINTR);
+  return r;
+}
+
+// V4L2_CID_EXPOSURE_AUTO_PRIORITY on an open V4L2 device node.
+class V4l2AutoExposurePriority : public frame_rate_hold::AutoExposurePriority {
+ public:
+  explicit V4l2AutoExposurePriority(int fd) : fd_(fd) {}
+
+  bool Get(int32_t* value) override {
+    struct v4l2_queryctrl query;
+    memset(&query, 0, sizeof(query));
+    query.id = V4L2_CID_EXPOSURE_AUTO_PRIORITY;
+    if (Ioctl(fd_, VIDIOC_QUERYCTRL, &query) != 0) return false;
+    if (query.flags & (V4L2_CTRL_FLAG_DISABLED | V4L2_CTRL_FLAG_READ_ONLY)) {
+      return false;
+    }
+    struct v4l2_control control;
+    memset(&control, 0, sizeof(control));
+    control.id = V4L2_CID_EXPOSURE_AUTO_PRIORITY;
+    if (Ioctl(fd_, VIDIOC_G_CTRL, &control) != 0) return false;
+    *value = control.value;
+    return true;
+  }
+
+  bool Set(int32_t value) override {
+    struct v4l2_control control;
+    memset(&control, 0, sizeof(control));
+    control.id = V4L2_CID_EXPOSURE_AUTO_PRIORITY;
+    control.value = value;
+    return Ioctl(fd_, VIDIOC_S_CTRL, &control) == 0;
+  }
+
+ private:
+  int fd_;
+};
+
+}  // namespace
 
 Camera::Camera(int camera_id,
                FlTextureRegistrar* texture_registrar,
@@ -88,6 +139,14 @@ void Camera::Initialize(FlMethodCall* method_call) {
       }
     }
     stream_format_.store(pixel_utils::SelectStreamFormat(group, range));
+
+    frame_rate_fixed_requested_ = false;
+    if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+      FlValue* v = fl_value_lookup_string(args, "fixedFrameRate");
+      frame_rate_fixed_requested_ =
+          v != nullptr && fl_value_get_type(v) == FL_VALUE_TYPE_BOOL &&
+          fl_value_get_bool(v);
+    }
   }
 
   state_.store(CameraState::kInitializing);
@@ -99,12 +158,17 @@ void Camera::Initialize(FlMethodCall* method_call) {
          config_.backend == CameraBackend::kPipeWire ? "PipeWire" : "V4L2",
          config_.target_width, config_.target_height, config_.target_fps);
 
+  // Before the pipeline starts, so the camera streams at the held rate from
+  // its first frame.
+  HoldFrameRate();
+
   GError* error = nullptr;
   if (!BuildPipeline(&error)) {
     g_info("[camera_desktop] Camera %d: BuildPipeline failed: %s", camera_id_,
            error ? error->message : "unknown error");
     RespondToPendingInit(false, error->message);
     g_error_free(error);
+    ReleaseFrameRate();
     state_.store(CameraState::kCreated);
     return;
   }
@@ -119,6 +183,7 @@ void Camera::Initialize(FlMethodCall* method_call) {
     gst_object_unref(pipeline_);
     pipeline_ = nullptr;
     appsink_ = nullptr;
+    ReleaseFrameRate();
     state_.store(CameraState::kCreated);
     return;
   }
@@ -253,6 +318,51 @@ bool Camera::BuildPipeline(GError** error) {
   return true;
 }
 
+void Camera::HoldFrameRate() {
+  // A retried Initialize: set back what an earlier attempt changed first, so
+  // its original value isn't lost.
+  ReleaseFrameRate();
+  if (!frame_rate_fixed_requested_) return;
+  if (config_.backend != CameraBackend::kV4L2) {
+    g_info("[camera_desktop] Camera %d: fixedFrameRate not held (PipeWire "
+           "camera, no V4L2 controls)",
+           camera_id_);
+    return;
+  }
+  int fd = open(config_.device_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) {
+    g_info("[camera_desktop] Camera %d: fixedFrameRate not held (can't open "
+           "%s: %s)",
+           camera_id_, config_.device_path.c_str(), strerror(errno));
+    return;
+  }
+  V4l2AutoExposurePriority control(fd);
+  frame_rate_hold_ = frame_rate_hold::Hold(control);
+  close(fd);
+  g_info("[camera_desktop] Camera %d: fixedFrameRate %s (auto exposure "
+         "priority %s)",
+         camera_id_, frame_rate_hold_.held ? "held" : "not held",
+         frame_rate_hold_.changed ? "set to 0"
+         : frame_rate_hold_.held  ? "already 0"
+                                  : "not available");
+}
+
+void Camera::ReleaseFrameRate() {
+  frame_rate_hold::HoldResult hold = frame_rate_hold_;
+  frame_rate_hold_ = frame_rate_hold::HoldResult();
+  if (!hold.changed) return;
+  int fd = open(config_.device_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+  bool restored = false;
+  if (fd >= 0) {
+    V4l2AutoExposurePriority control(fd);
+    restored = frame_rate_hold::Release(control, hold);
+    close(fd);
+  }
+  g_info("[camera_desktop] Camera %d: auto exposure priority %s %d",
+         camera_id_, restored ? "set back to" : "could not be set back to",
+         hold.original);
+}
+
 void Camera::RespondToPendingInit(bool success, const char* error_message) {
   if (!pending_init_call_) return;
 
@@ -268,6 +378,8 @@ void Camera::RespondToPendingInit(bool success, const char* error_message) {
                              fl_value_new_float((double)actual_width_.load()));
     fl_value_set_string_take(result, "previewHeight",
                              fl_value_new_float((double)actual_height_.load()));
+    fl_value_set_string_take(result, "frameRateFixed",
+                             fl_value_new_bool(frame_rate_hold_.held));
     fl_method_call_respond_success(pending_init_call_, result, nullptr);
   } else {
     g_autoptr(FlValue) details = fl_value_new_null();
@@ -583,6 +695,7 @@ gboolean Camera::OnInitTimeout(gpointer user_data) {
     if (self->pipeline_) {
       gst_element_set_state(self->pipeline_, GST_STATE_NULL);
     }
+    self->ReleaseFrameRate();
     self->state_.store(CameraState::kCreated);
   }
   return G_SOURCE_REMOVE;
@@ -832,6 +945,7 @@ void Camera::Dispose() {
     pipeline_ = nullptr;
     appsink_ = nullptr;
   }
+  ReleaseFrameRate();
 
   // Now safe: the GStreamer streaming thread is guaranteed to have exited
   // OnNewSample and will never access image_stream_buffer_ again.

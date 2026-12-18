@@ -10,12 +10,14 @@
 #include <wrl/client.h>
 #include <wrl/implements.h>
 
+#include <atomic>
 #include <chrono>
 #include <iterator>
 #include <mutex>
 #include <string>
 #include <thread>
 
+#include "ks_control.h"
 #include "logging.h"
 
 using Microsoft::WRL::ChainInterfaces;
@@ -27,8 +29,8 @@ using Microsoft::WRL::RuntimeClassFlags;
 
 namespace {
 
-// KS pin category of a capture pin (PINNAME_VIDEO_CAPTURE == PINNAME_CAPTURE).
-// Declared here to avoid pulling in ks.h/ksmedia.h and their INITGUID rules.
+// KS pin category of a capture pin (PINNAME_VIDEO_CAPTURE == PINNAME_CAPTURE),
+// as a plain GUID value.
 constexpr GUID kPinCategoryCapture = {
     0xfb6c4281, 0x0353, 0x11d1, {0x90, 0x5f, 0x00, 0x00, 0xc0, 0xcc, 0x16, 0xba}};
 
@@ -281,10 +283,37 @@ class FakeCameraStream
 // Source
 // ---------------------------------------------------------------------------
 
+// The fake camera's auto exposure priority
+// (KSPROPERTY_CAMERACONTROL_AUTO_EXPOSURE_PRIORITY). 1, like most webcams,
+// until fixedFrameRate turns it off. Kept for the process, as a real camera
+// keeps its controls after the app closes it, so a test can see that dispose
+// set it back.
+std::atomic<LONG> g_auto_exposure_priority{1};
+
+// Appends "auto exposure priority set to N" to the file named by
+// CAMERA_DESKTOP_FAKE_CAMERA_CONTROL_LOG, if set, so CI can check the plugin
+// set the control back (the app's stderr doesn't reach `flutter test`).
+void RecordAutoExposurePriority(LONG value) {
+  wchar_t path[MAX_PATH] = {};
+  DWORD n = GetEnvironmentVariableW(L"CAMERA_DESKTOP_FAKE_CAMERA_CONTROL_LOG",
+                                    path, MAX_PATH);
+  if (n == 0 || n >= MAX_PATH) return;
+  HANDLE file = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
+                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return;
+  const std::string line =
+      "auto exposure priority set to " + std::to_string(value) + "\n";
+  DWORD written = 0;
+  WriteFile(file, line.data(), static_cast<DWORD>(line.size()), &written,
+            nullptr);
+  CloseHandle(file);
+}
+
 class FakeCameraSource
     : public RuntimeClass<RuntimeClassFlags<ClassicCom>,
                           ChainInterfaces<IMFMediaSourceEx, IMFMediaSource,
-                                          IMFMediaEventGenerator>> {
+                                          IMFMediaEventGenerator>,
+                          IKsControl> {
  public:
   HRESULT Init() {
     std::lock_guard<std::mutex> lk(mu_);
@@ -445,6 +474,46 @@ class FakeCameraSource
   STDMETHODIMP SetD3DManager(IUnknown*) override {
     // Frames are produced in system memory; no D3D manager needed.
     return S_OK;
+  }
+
+  // IKsControl: only the auto exposure priority camera control, as a UVC
+  // webcam's driver offers it. Every other property set is unknown.
+  STDMETHODIMP KsProperty(PKSPROPERTY property, ULONG property_length,
+                          LPVOID data, ULONG data_length,
+                          ULONG* bytes_returned) override {
+    if (!property || !bytes_returned) return E_POINTER;
+    *bytes_returned = 0;
+    if (property_length < sizeof(KSPROPERTY)) return E_INVALIDARG;
+    if (!IsEqualGUID(property->Set, PROPSETID_VIDCAP_CAMERACONTROL) ||
+        property->Id != KSPROPERTY_CAMERACONTROL_AUTO_EXPOSURE_PRIORITY) {
+      return HRESULT_FROM_WIN32(ERROR_SET_NOT_FOUND);
+    }
+    if (!data || data_length < sizeof(KSPROPERTY_CAMERACONTROL_S)) {
+      return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    }
+    auto* control = static_cast<KSPROPERTY_CAMERACONTROL_S*>(data);
+    if (property->Flags & KSPROPERTY_TYPE_GET) {
+      control->Value = g_auto_exposure_priority.load();
+      control->Flags = KSPROPERTY_CAMERACONTROL_FLAGS_MANUAL;
+      control->Capabilities = KSPROPERTY_CAMERACONTROL_FLAGS_MANUAL;
+      *bytes_returned = sizeof(KSPROPERTY_CAMERACONTROL_S);
+      return S_OK;
+    }
+    if (property->Flags & KSPROPERTY_TYPE_SET) {
+      if (control->Value != 0 && control->Value != 1) return E_INVALIDARG;
+      g_auto_exposure_priority.store(control->Value);
+      DebugLog("FakeCamera: auto exposure priority set to " +
+               std::to_string(control->Value));
+      RecordAutoExposurePriority(control->Value);
+      return S_OK;
+    }
+    return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+  }
+  STDMETHODIMP KsMethod(PKSMETHOD, ULONG, LPVOID, ULONG, ULONG*) override {
+    return HRESULT_FROM_WIN32(ERROR_SET_NOT_FOUND);
+  }
+  STDMETHODIMP KsEvent(PKSEVENT, ULONG, LPVOID, ULONG, ULONG*) override {
+    return HRESULT_FROM_WIN32(ERROR_SET_NOT_FOUND);
   }
 
  private:

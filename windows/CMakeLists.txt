@@ -7,6 +7,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(PLUGIN_NAME "camera_desktop_plugin")
 
 add_library(${PLUGIN_NAME} SHARED
+  auto_exposure_priority.cpp
   camera_desktop_plugin.cpp
   camera.cpp
   camera_texture.cpp

@@ -200,6 +200,13 @@ jobs:
             test/native/windows_frame_rate_selection_test.cc \
             -o windows_frame_rate_selection_test
           ./windows_frame_rate_selection_test
+          for t in linux windows; do
+            g++ -std=c++17 -Wall -Wextra -Werror -Wconversion \
+              -fsanitize=address,undefined -fno-sanitize-recover=all \
+              -I"$t" -Itest/native \
+              test/native/frame_rate_hold_test.cc -o "${t}_frame_rate_hold_test"
+            "./${t}_frame_rate_hold_test"
+          done
       # -O3, as Flutter's Linux template builds release apps and plugins.
       - name: Time the yuv420 (NV12) stream conversion
         run: |
@@ -218,7 +225,9 @@ jobs:
           cl /nologo /std:c++17 /W4 /WX /EHsc /utf-8 /Iwindows /Itest\native test\native\windows_pixel_utils_test.cc /Fe:windows_pixel_utils_test.exe || exit /b 1
           windows_pixel_utils_test.exe || exit /b 1
           cl /nologo /std:c++17 /W4 /WX /EHsc /utf-8 /Iwindows /Itest\native test\native\windows_frame_rate_selection_test.cc /Fe:windows_frame_rate_selection_test.exe || exit /b 1
-          windows_frame_rate_selection_test.exe
+          windows_frame_rate_selection_test.exe || exit /b 1
+          cl /nologo /std:c++17 /W4 /WX /EHsc /utf-8 /Iwindows /Itest\native test\native\frame_rate_hold_test.cc /Fe:windows_frame_rate_hold_test.exe || exit /b 1
+          windows_frame_rate_hold_test.exe
       # /O2, as CMake builds Windows release apps and plugins.
       - name: Time the yuv420 (NV12) stream conversion
         shell: cmd
@@ -231,7 +240,8 @@ jobs:
   # integration test asserts the streamed bytes are really BGRA (red in byte 2)
   # on both the FFI and MethodChannel paths, and that yuv420 streams are NV12
   # with BT.601 red in both ranges. A second test measures the rate
-  # MediaSettings.fps delivers.
+  # MediaSettings.fps delivers, and that CameraDesktopSettings.fixedFrameRate
+  # is reported not held (the loopback camera has no auto exposure priority).
   test-linux-stream-e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -320,13 +330,16 @@ jobs:
   # Foundation capture engine, and the integration test asserts the streamed
   # bytes are really BGRA (red in byte 2) on both the FFI and MethodChannel
   # paths, and that yuv420 streams are NV12 with BT.601 red in both ranges. A
-  # second test measures the rate MediaSettings.fps delivers.
+  # second test measures the rate MediaSettings.fps delivers, and that
+  # CameraDesktopSettings.fixedFrameRate turns the fake camera's auto exposure
+  # priority off, is reported held, and is set back at dispose.
   test-windows-stream-e2e:
     runs-on: windows-latest
     timeout-minutes: 30
     env:
       CAMERA_DESKTOP_FAKE_CAMERA: "1"
       CAMERA_DESKTOP_LOG: "1"
+      CAMERA_DESKTOP_FAKE_CAMERA_CONTROL_LOG: ${{ github.workspace }}\fake-camera-control.log
     steps:
       - uses: actions/checkout@v5
       - uses: subosito/flutter-action@v2
@@ -367,6 +380,14 @@ jobs:
           flutter test integration_test/frame_rate_test.dart \
             -d windows --dart-define=FRAME_RATE_TEST_CAMERA=windows-fake -v 2>&1 \
             | tee ../e2e-fps.log | grep -E "frame-rate|tests passed|failed|Error|Exception"
+      - name: Check fixedFrameRate set the fake camera's control back
+        shell: bash
+        run: |
+          log=fake-camera-control.log
+          cat "$log"
+          # Two fixedFrameRate sessions: each turns it off and sets it back.
+          [ "$(cat "$log")" = "$(printf 'auto exposure priority set to %s\n' 0 1 0 1)" ] \
+            || { echo "::error::the fake camera's auto exposure priority was not turned off and set back twice"; exit 1; }
       - name: Plugin and fake camera log
         if: always()
         shell: bash

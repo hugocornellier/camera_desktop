@@ -23,6 +23,10 @@ import 'package:integration_test/integration_test.dart';
 ///   GStreamer pipeline resamples (videorate) to the requested rate. Below
 ///   the camera's rate frames are dropped, so the request is delivered;
 ///   above it, the stream still delivers the camera's 30 fps.
+///
+/// `CameraDesktopSettings.fixedFrameRate` is held on the Windows fake camera
+/// (it has the auto exposure priority control) and not on the v4l2loopback
+/// camera (it has no such control).
 const String _ciCamera = String.fromEnvironment('FRAME_RATE_TEST_CAMERA');
 
 void main() {
@@ -76,6 +80,39 @@ void main() {
       await sub.cancel();
     }
     return counted / (watch.elapsedMicroseconds / 1e6);
+  }
+
+  /// Streams [cameraId] for [windows] one-second windows after a 1.5 s
+  /// warm-up and returns the median of the windows' frame counts: the rate
+  /// the camera runs at, with a one-off stall of a busy CI runner (half a
+  /// second without frames now and then) left out.
+  Future<double> steadyRate(int cameraId, {int windows = 5}) async {
+    final warmUp = Stopwatch();
+    final watch = Stopwatch();
+    final counts = List<int>.filled(windows, 0);
+    final done = Completer<void>();
+    final sub = plugin.onStreamedFrameAvailable(cameraId).listen((_) {
+      if (!warmUp.isRunning && !watch.isRunning) warmUp.start();
+      if (warmUp.isRunning && warmUp.elapsedMilliseconds >= 1500) {
+        warmUp.stop();
+        watch.start();
+        return;
+      }
+      if (!watch.isRunning) return;
+      final window = watch.elapsedMicroseconds ~/ 1000000;
+      if (window < windows) {
+        counts[window]++;
+      } else if (!done.isCompleted) {
+        done.complete();
+      }
+    });
+    try {
+      await done.future.timeout(Duration(seconds: windows + 30));
+    } finally {
+      await sub.cancel();
+    }
+    final sorted = [...counts]..sort();
+    return sorted[windows ~/ 2].toDouble();
   }
 
   /// Creates a camera with [fps] (null: not passed), streams it and returns
@@ -166,13 +203,23 @@ void main() {
   testWidgets('CameraDesktopSettings.fixedFrameRate is reported', (
     tester,
   ) async {
-    final all = Platform.isMacOS && _ciCamera.isEmpty
+    final all = Platform.isMacOS || _ciCamera.isNotEmpty
         ? await cameras()
         : const <CameraDescription>[];
     if (all.isEmpty) {
-      markTestSkipped('macOS cameras only.');
+      markTestSkipped(
+        'No camera (macOS), or no FRAME_RATE_TEST_CAMERA (Linux, Windows).',
+      );
       return;
     }
+    // CI's virtual cameras: whether a fixed rate is held, and the rate
+    // delivered when fps is not passed (as in the test above).
+    final ({bool held, double defaultRate})? ci = switch (_ciCamera) {
+      '' => null,
+      'windows-fake' => (held: true, defaultRate: 60),
+      'linux-loopback' => (held: false, defaultRate: 30),
+      _ => throw ArgumentError('Unknown FRAME_RATE_TEST_CAMERA $_ciCamera'),
+    };
     for (final camera in all) {
       // fps null: hold the format's own rate (30 on every camera tested).
       for (final (fixed, fps) in [(false, 30), (true, 30), (true, null)]) {
@@ -182,20 +229,30 @@ void main() {
         );
         final cameraId = await plugin.createCameraWithSettings(
           camera,
-          MediaSettings(resolutionPreset: ResolutionPreset.high, fps: fps),
+          MediaSettings(
+            resolutionPreset: ci == null
+                ? ResolutionPreset.high
+                : ResolutionPreset.low,
+            fps: fps,
+          ),
         );
         try {
           expect(plugin.isFrameRateFixed(cameraId), isNull);
           await plugin.initializeCamera(cameraId);
           final held = plugin.isFrameRateFixed(cameraId);
-          final delivered = await measure(cameraId);
+          final delivered = await steadyRate(cameraId);
           // ignore: avoid_print
           print(
             '[frame-rate] ${camera.name}: fixedFrameRate $fixed, '
             'fps ${fps ?? 'none'}, held $held, '
             'delivered ${delivered.toStringAsFixed(1)} fps',
           );
-          if (!fixed) {
+          if (ci != null) {
+            expect(held, fixed && ci.held);
+            // Holding the rate doesn't change the rate itself.
+            final want = fps?.toDouble() ?? ci.defaultRate;
+            expect(delivered, closeTo(want, want * _ciTolerance));
+          } else if (!fixed) {
             expect(held, isFalse);
           } else if (held == true) {
             // Held (built-in cameras and Continuity Camera): the rate, even

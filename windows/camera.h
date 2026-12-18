@@ -20,7 +20,9 @@
 #include <thread>
 #include <vector>
 
+#include "auto_exposure_priority.h"
 #include "camera_texture.h"
+#include "frame_rate_hold.h"
 #include "pixel_utils.h"
 #include "record_handler.h"
 
@@ -61,11 +63,13 @@ class Camera : public std::enable_shared_from_this<Camera> {
 
   // |stream_format| is the image stream's frame format for the camera's
   // lifetime (see pixel_utils::SelectStreamFormat), like the macOS capture
-  // session's pixel format.
+  // session's pixel format. |fixed_frame_rate| asks the camera to hold its
+  // frame rate in dim light (see HoldFrameRate).
   void Initialize(
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result,
       pixel_utils::StreamFormat stream_format =
-          pixel_utils::StreamFormat::kBgra);
+          pixel_utils::StreamFormat::kBgra,
+      bool fixed_frame_rate = false);
 
   void TakePicture(
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
@@ -105,6 +109,13 @@ class Camera : public std::enable_shared_from_this<Camera> {
   void CompleteInit(bool success, const std::string& error,
                     int width = 0, int height = 0);
   void FailAllPendingResults(const std::string& error);
+
+  // fixedFrameRate: turns off the camera's auto exposure priority so auto
+  // exposure can't lower the frame rate, and records whether it holds. A
+  // camera without the control is not held. ReleaseFrameRate sets the
+  // control back. Both run on COM (MTA) threads.
+  void HoldFrameRate(IMFMediaSource* source);
+  void ReleaseFrameRate();
 
   void DisposeInternal();
   void SendError(const std::string& description);
@@ -209,6 +220,14 @@ class Camera : public std::enable_shared_from_this<Camera> {
   // Set by Initialize before capture starts; read on the capture thread.
   std::atomic<pixel_utils::StreamFormat> stream_format_{
       pixel_utils::StreamFormat::kBgra};
+
+  // fixedFrameRate. The request is set by Initialize before the engine is
+  // created; the hold is made while creating it and released at dispose.
+  std::atomic<bool> fixed_frame_rate_requested_{false};
+  std::atomic<bool> frame_rate_held_{false};
+  std::mutex frame_rate_mutex_;
+  std::unique_ptr<frame_rate_hold::AutoExposurePriority> auto_exposure_priority_;
+  frame_rate_hold::HoldResult frame_rate_hold_;
 
   struct ImageStreamSlot {
     std::vector<uint8_t> data;  // BGRA; ImageStreamLoop converts to NV12

@@ -379,6 +379,10 @@ HRESULT Camera::CreateCaptureEngine() {
   DebugLog("init-timing: +" + std::to_string(InitElapsedMs()) +
            "ms after MFCreateDeviceSource (camera opened)");
 
+  // Before the engine starts, so the camera streams at the held rate from its
+  // first frame.
+  HoldFrameRate(video_source.Get());
+
   // Audio device source, best-effort (non-fatal).
   ComPtr<IMFMediaSource> audio_source;
   if (config_.enable_audio) {
@@ -635,7 +639,7 @@ HRESULT Camera::StartPreviewInternal() {
 
 void Camera::Initialize(
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result,
-    pixel_utils::StreamFormat stream_format) {
+    pixel_utils::StreamFormat stream_format, bool fixed_frame_rate) {
   {
     std::lock_guard<std::mutex> lk(state_mutex_);
     if (state_ != CameraState::kCreated) {
@@ -645,6 +649,7 @@ void Camera::Initialize(
     state_ = CameraState::kInitializing;
   }
   stream_format_.store(stream_format);
+  fixed_frame_rate_requested_.store(fixed_frame_rate);
 
   {
     std::lock_guard<std::mutex> lk(pending_mutex_);
@@ -1004,6 +1009,8 @@ void Camera::CompleteInit(bool success, const std::string& error,
          flutter::EncodableValue(record_height_)},
         {flutter::EncodableValue("recordFps"),
          flutter::EncodableValue(record_fps_)},
+        {flutter::EncodableValue("frameRateFixed"),
+         flutter::EncodableValue(frame_rate_held_.load())},
     }));
   } else {
     {
@@ -1482,6 +1489,42 @@ void Camera::DisposeAsync(std::function<void()> on_done) {
   dispose_thread_ = std::thread([self]() { self->DisposeInternal(); });
 }
 
+void Camera::HoldFrameRate(IMFMediaSource* source) {
+  // A retried Initialize: set back what an earlier attempt changed first, so
+  // its original value isn't lost.
+  ReleaseFrameRate();
+  if (!fixed_frame_rate_requested_.load()) return;
+  std::lock_guard<std::mutex> lk(frame_rate_mutex_);
+  auto_exposure_priority_ = OpenAutoExposurePriority(source);
+  if (!auto_exposure_priority_) {
+    DebugLog("HoldFrameRate: fixedFrameRate not held (no IKsControl)");
+    return;
+  }
+  frame_rate_hold_ = frame_rate_hold::Hold(*auto_exposure_priority_);
+  frame_rate_held_.store(frame_rate_hold_.held);
+  DebugLog(std::string("HoldFrameRate: fixedFrameRate ") +
+           (frame_rate_hold_.held ? "held" : "not held") +
+           " (auto exposure priority " +
+           (frame_rate_hold_.changed  ? "set to 0"
+            : frame_rate_hold_.held   ? "already 0"
+                                      : "not available") +
+           ")");
+}
+
+void Camera::ReleaseFrameRate() {
+  std::lock_guard<std::mutex> lk(frame_rate_mutex_);
+  frame_rate_held_.store(false);
+  if (auto_exposure_priority_ && frame_rate_hold_.changed) {
+    const bool restored =
+        frame_rate_hold::Release(*auto_exposure_priority_, frame_rate_hold_);
+    DebugLog(std::string("ReleaseFrameRate: auto exposure priority ") +
+             (restored ? "set back to " : "could not be set back to ") +
+             std::to_string(frame_rate_hold_.original));
+  }
+  frame_rate_hold_ = frame_rate_hold::HoldResult();
+  auto_exposure_priority_.reset();
+}
+
 void Camera::DisposeInternal() {
   CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   DebugLog("Camera::DisposeInternal begin");
@@ -1513,8 +1556,11 @@ void Camera::DisposeInternal() {
     if (FAILED(stop_prev_hr)) {
       DebugLog("DisposeInternal: StopPreview failed " + HrToString(stop_prev_hr));
     }
+    // While the engine still holds the source open.
+    ReleaseFrameRate();
     capture_engine_.Reset();
   }
+  ReleaseFrameRate();
 
   preview_sink_.Reset();
   base_preview_media_type_.Reset();

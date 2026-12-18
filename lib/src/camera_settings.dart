@@ -41,7 +41,10 @@ class CameraDesktopSettings {
   /// Not every camera or platform can do this: after initializing, check
   /// [CameraDesktopPlugin.isFrameRateFixed]. On macOS it holds cameras whose
   /// exposure AVFoundation controls (built-in cameras and Continuity Camera),
-  /// but not an external USB camera's own auto exposure.
+  /// but not an external USB camera's own auto exposure. On Linux and Windows
+  /// it turns off the camera's auto exposure priority (a UVC control most USB
+  /// webcams have) and sets it back at dispose, so it holds cameras that have
+  /// that control.
   final bool fixedFrameRate;
 
   @override

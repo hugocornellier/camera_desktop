@@ -11,6 +11,7 @@
 
 #include "camera_texture.h"
 #include "device_enumerator.h"
+#include "frame_rate_hold.h"
 #include "pixel_utils.h"
 #include "record_handler.h"
 
@@ -63,7 +64,9 @@ class Camera {
   // Builds and starts the GStreamer pipeline. Responds to |method_call|
   // asynchronously once the first frame arrives or an error/timeout occurs.
   // Its `imageFormatGroup` and `yuv420Range` arguments choose the image
-  // stream's format (see pixel_utils::SelectStreamFormat).
+  // stream's format (see pixel_utils::SelectStreamFormat), and
+  // `fixedFrameRate` asks the camera to hold its frame rate in dim light
+  // (see HoldFrameRate).
   void Initialize(FlMethodCall* method_call);
 
   // Captures a still image and saves it to a temporary JPEG file.
@@ -98,6 +101,13 @@ class Camera {
  private:
   bool BuildPipeline(GError** error);
   void RespondToPendingInit(bool success, const char* error_message);
+
+  // fixedFrameRate: turns off the V4L2 camera's auto exposure priority
+  // (V4L2_CID_EXPOSURE_AUTO_PRIORITY) so auto exposure can't lower the frame
+  // rate, and records whether it holds. A PipeWire camera, or one without
+  // the control, is not held. ReleaseFrameRate sets the control back.
+  void HoldFrameRate();
+  void ReleaseFrameRate();
 
   // GStreamer callbacks (static with user_data = Camera*).
   static GstFlowReturn OnNewSample(GstAppSink* sink, gpointer user_data);
@@ -145,6 +155,10 @@ class Camera {
   // and read on the GStreamer streaming thread.
   std::atomic<pixel_utils::StreamFormat> stream_format_{
       pixel_utils::StreamFormat::kBgra};
+
+  // fixedFrameRate, set by Initialize; main thread only.
+  bool frame_rate_fixed_requested_ = false;
+  frame_rate_hold::HoldResult frame_rate_hold_;
 
   // FFI image stream shared buffer.
   // NOTE: The |ready| field acts as a release/acquire flag between the
