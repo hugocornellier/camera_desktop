@@ -253,7 +253,7 @@ jobs:
   # MediaSettings.fps delivers, and that CameraDesktopSettings.fixedFrameRate
   # is reported not held (the loopback camera has no auto exposure priority).
   # Last, two loopback cameras fed different formats (YUY2 640x480 at 30 fps
-  # and motion JPEG 320x240 at 15 fps) check capture format listing and
+  # and UYVY 320x240 at 15 fps) check capture format listing and
   # selection (CameraDesktopSettings.captureFormat).
   test-linux-stream-e2e:
     runs-on: ubuntu-latest
@@ -347,9 +347,10 @@ jobs:
           sudo nohup gst-launch-1.0 -q videotestsrc pattern=red is-live=true \
             ! video/x-raw,format=YUY2,width=640,height=480,framerate=30/1 \
             ! v4l2sink device=/dev/video10 > feeder-a.log 2>&1 &
+          # v4l2sink takes raw video only, so the second camera is UYVY
+          # (not motion JPEG).
           sudo nohup gst-launch-1.0 -q videotestsrc pattern=green is-live=true \
-            ! video/x-raw,width=320,height=240,framerate=15/1 \
-            ! jpegenc ! image/jpeg,width=320,height=240,framerate=15/1 \
+            ! video/x-raw,format=UYVY,width=320,height=240,framerate=15/1 \
             ! v4l2sink device=/dev/video11 > feeder-b.log 2>&1 &
           for dev in /dev/video10 /dev/video11; do
             for i in $(seq 1 30); do

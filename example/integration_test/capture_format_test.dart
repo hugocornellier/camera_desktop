@@ -18,7 +18,7 @@ import 'package:integration_test/integration_test.dart';
 ///   YUY2 640x480 and 320x240 at 30, 15 and 60 fps, then 160x120 in YUY2 at
 ///   15 and in NV12 at 15 and 30.
 /// * `linux-loopback`: two v4l2loopback cameras, "CI Camera A" fed YUY2
-///   640x480 at 30 fps and "CI Camera B" fed motion JPEG 320x240 at 15 fps.
+///   640x480 at 30 fps and "CI Camera B" fed UYVY 320x240 at 15 fps.
 ///   With exclusive_caps=1 each lists only the format it is fed.
 const String _ciCamera = String.fromEnvironment('CAPTURE_FORMAT_TEST_CAMERA');
 
@@ -337,14 +337,10 @@ void main() {
       30,
     ]);
     expect(aFormats, [yuyv]);
-    // Motion JPEG: v4l2loopback stores the pixel format v4l2sink picks for
-    // image/jpeg, MJPG or JPEG.
-    expect(bFormats, hasLength(1));
-    final mjpeg = bFormats.single;
-    expect(mjpeg.encoding, CameraDesktopCaptureEncoding.mjpeg);
-    expect(mjpeg.rawEncoding, anyOf('MJPG', 'JPEG'));
-    expect((mjpeg.width, mjpeg.height), (320, 240));
-    expect(mjpeg.frameRateRanges, [const CameraDesktopFrameRateRange(15, 15)]);
+    final uyvy = format(CameraDesktopCaptureEncoding.uyvy, 'UYVY', 320, 240, [
+      15,
+    ]);
+    expect(bFormats, [uyvy]);
 
     // Without a request: the format the preset's pipeline negotiated.
     plugin.setCameraSettings(a, null);
@@ -370,11 +366,11 @@ void main() {
       yuyv,
       30,
     );
-    // Motion JPEG, decoded by the pipeline, at the format's own size.
+    // The other camera's format, by its raw code, at its own size.
     await expectFormat(
       b,
-      CameraDesktopCaptureFormatRequest.of(mjpeg, frameRate: 15),
-      mjpeg,
+      CameraDesktopCaptureFormatRequest.of(uyvy, frameRate: 15),
+      uyvy,
       15,
     );
     // Exact or fail.
