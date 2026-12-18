@@ -197,6 +197,116 @@ inline int FindMode(const std::vector<Mode>& modes, const Format& format,
   return -1;
 }
 
+// ---------------------------------------------------------------------------
+// Resolution presets: the size a ResolutionPreset selects when no capture
+// format is requested. The same rule on every platform (macOS's
+// CaptureFormatChooser.presetFormat implements it in Swift).
+// ---------------------------------------------------------------------------
+
+// ResolutionPreset, in the Dart enum's index order.
+enum Preset {
+  kPresetLow = 0,
+  kPresetMedium = 1,
+  kPresetHigh = 2,
+  kPresetVeryHigh = 3,
+  kPresetUltraHigh = 4,
+  kPresetMax = 5,
+};
+
+// A preset's first choice needs at least this rate.
+constexpr double kPresetMinRate = 15.0;
+
+// The tallest frame a preset selects, from the camera_platform_interface
+// docs: low ~240p, medium ~480p, high ~720p, veryHigh ~1080p, ultraHigh
+// ~2160p, max (and any other value) no limit.
+inline uint32_t PresetMaxHeight(int preset) {
+  switch (preset) {
+    case kPresetLow:
+      return 240;
+    case kPresetMedium:
+      return 480;
+    case kPresetHigh:
+      return 720;
+    case kPresetVeryHigh:
+      return 1080;
+    case kPresetUltraHigh:
+      return 2160;
+    default:
+      return UINT32_MAX;
+  }
+}
+
+// One size a camera offers at one rate (or at its highest rate), as far as
+// the preset is concerned. fps <= 0: unknown.
+struct SizeRate {
+  uint32_t width = 0;
+  uint32_t height = 0;
+  double fps = 0.0;
+};
+
+// Whether a is bigger than b: taller, then wider.
+inline bool IsBigger(const SizeRate& a, const SizeRate& b) {
+  if (a.height != b.height) return a.height > b.height;
+  return a.width > b.width;
+}
+
+inline bool IsSameSize(const SizeRate& a, const SizeRate& b) {
+  return a.width == b.width && a.height == b.height;
+}
+
+// The index in |modes| of the one a preset selects, or -1 when |modes| is
+// empty. Only modes wider than tall count, unless the camera has none.
+// Among those:
+//   1. the biggest (tallest, then widest) at most |max_height| high that
+//      reaches |min_fps|;
+//   2. else the biggest at most |max_height| high, at any rate;
+//   3. else the smallest the camera has.
+// Within that size, the mode with the highest rate, and the first (in the
+// camera's order) among equal ones.
+inline int PresetMode(const std::vector<SizeRate>& modes, uint32_t max_height,
+                      double min_fps) {
+  bool any_landscape = false;
+  for (const SizeRate& m : modes) {
+    if (m.width > m.height) any_landscape = true;
+  }
+  auto counts = [&](const SizeRate& m) {
+    return !any_landscape || m.width > m.height;
+  };
+  // |better| says whether a size beats the best so far in that pass.
+  auto pick = [&](auto eligible, auto better) {
+    int best = -1;
+    for (size_t i = 0; i < modes.size(); ++i) {
+      const SizeRate& m = modes[i];
+      if (!counts(m) || !eligible(m)) continue;
+      if (best < 0) {
+        best = static_cast<int>(i);
+        continue;
+      }
+      const SizeRate& b = modes[static_cast<size_t>(best)];
+      if (IsSameSize(m, b) ? m.fps > b.fps : better(m, b)) {
+        best = static_cast<int>(i);
+      }
+    }
+    return best;
+  };
+  auto bigger = [](const SizeRate& a, const SizeRate& b) {
+    return IsBigger(a, b);
+  };
+  auto smaller = [](const SizeRate& a, const SizeRate& b) {
+    return IsBigger(b, a);
+  };
+  int best = pick(
+      [&](const SizeRate& m) {
+        return m.height <= max_height && m.fps >= min_fps;
+      },
+      bigger);
+  if (best >= 0) return best;
+  best = pick([&](const SizeRate& m) { return m.height <= max_height; },
+              bigger);
+  if (best >= 0) return best;
+  return pick([](const SizeRate&) { return true; }, smaller);
+}
+
 }  // namespace capture_format
 
 #endif  // CAMERA_DESKTOP_WINDOWS_CAPTURE_FORMAT_CHOOSER_H_

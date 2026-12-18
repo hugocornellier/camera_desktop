@@ -108,9 +108,10 @@ constexpr bool kVerboseMediaTypeLog = false;
 
 // Finds the device media type to use for the given stream: the size the
 // resolution preset selects (the biggest at or below max_height among modes
-// at or above min_framerate), at the highest rate, or, when requested_fps > 0
-// (MediaSettings.fps), at the supported rate for requested_fps. See
-// frame_rate_selection::SelectMode.
+// at or above min_framerate, else at any rate, else the smallest), at the
+// highest rate, or, when requested_fps > 0 (MediaSettings.fps), at the
+// supported rate for requested_fps. False only when the stream has no
+// media types. See frame_rate_selection::SelectMode.
 bool FindBestMediaType(DWORD stream_index, IMFCaptureSource* source,
                        IMFMediaType** out_type, uint32_t max_height,
                        uint32_t* out_width, uint32_t* out_height,
@@ -152,7 +153,8 @@ bool FindBestMediaType(DWORD stream_index, IMFCaptureSource* source,
                  "] rejected (no frame size attribute)");
       continue;
     }
-    // Counted for the log only; SelectMode applies these limits.
+    // Counted for the log only; SelectMode applies these limits (and falls
+    // back past them when no mode is within them).
     if (fps < min_framerate) {
       ++rej_fps;
     } else if (h > max_height) {
@@ -243,14 +245,7 @@ int64_t Camera::RegisterTexture() {
 // ============================================================================
 
 uint32_t Camera::MaxPreviewHeightForPreset() const {
-  switch (config_.resolution_preset) {
-    case 0:  return 240;
-    case 1:  return 480;
-    case 2:  return 720;
-    case 3:  return 720;
-    case 4:  return 1080;
-    default: return 0xFFFFFFFF;
-  }
+  return capture_format::PresetMaxHeight(config_.resolution_preset);
 }
 
 uint32_t Camera::MaxRecordHeightForPreset() const {
@@ -587,16 +582,6 @@ HRESULT Camera::FindBaseMediaTypes() {
         (DWORD)MF_CAPTURE_ENGINE_PREFERRED_SOURCE_STREAM_FOR_VIDEO_RECORD,
         source.Get(), &base_capture_media_type_, max_record_h, &rw, &rh,
         &rfps, encoder_fps);
-  }
-
-  if (!found_record) {
-    // Fallback to a permissive minimum to keep devices with sparse modes usable.
-    DebugLog("FindBaseMediaTypes: first FindBestMediaType (record) failed for fps=" +
-             std::to_string(encoder_fps) + ", retrying with min_fps=5.0");
-    found_record = FindBestMediaType(
-        (DWORD)MF_CAPTURE_ENGINE_PREFERRED_SOURCE_STREAM_FOR_VIDEO_RECORD,
-        source.Get(), &base_capture_media_type_, max_record_h, &rw, &rh, &rfps,
-        5.0f, requested);
   }
 
   if (!found_record) {

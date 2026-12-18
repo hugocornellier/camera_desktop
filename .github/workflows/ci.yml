@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'prep/**']
   pull_request:
-    branches: [main]
+    branches: [main, 'prep/**']
 
 jobs:
   analyze:
@@ -373,6 +373,11 @@ jobs:
           cd example
           xvfb-run -a flutter test integration_test/capture_format_test.dart \
             -d linux --dart-define=CAPTURE_FORMAT_TEST_CAMERA=linux-loopback
+      - name: Run the resolution preset integration test
+        run: |
+          cd example
+          xvfb-run -a flutter test integration_test/preset_size_test.dart \
+            -d linux --dart-define=PRESET_SIZE_TEST_CAMERA=linux-loopback
       - name: Feeder log
         if: always()
         run: cat feeder.log feeder-a.log feeder-b.log || true
@@ -387,7 +392,9 @@ jobs:
   # CameraDesktopSettings.fixedFrameRate turns the fake camera's auto exposure
   # priority off, is reported held, and is set back at dispose. A third lists
   # the fake camera's capture formats (YUY2 and NV12, in three sizes) and
-  # captures in the ones CameraDesktopSettings.captureFormat selects.
+  # captures in the ones CameraDesktopSettings.captureFormat selects. A fourth
+  # adds NV12 sizes up to 5000x4000 (CAMERA_DESKTOP_FAKE_CAMERA_LARGE_SIZES)
+  # and checks the size every ResolutionPreset selects.
   test-windows-stream-e2e:
     runs-on: windows-latest
     timeout-minutes: 30
@@ -451,6 +458,16 @@ jobs:
           # Two fixedFrameRate sessions: each turns it off and sets it back.
           [ "$(cat "$log")" = "$(printf 'auto exposure priority set to %s\n' 0 1 0 1)" ] \
             || { echo "::error::the fake camera's auto exposure priority was not turned off and set back twice"; exit 1; }
+      - name: Run the resolution preset integration test
+        shell: bash
+        env:
+          CAMERA_DESKTOP_FAKE_CAMERA_LARGE_SIZES: "1"
+        run: |
+          set -o pipefail
+          cd example
+          flutter test integration_test/preset_size_test.dart \
+            -d windows --dart-define=PRESET_SIZE_TEST_CAMERA=windows-fake-large -v 2>&1 \
+            | tee ../e2e-preset-size.log | grep -E "preset-size|tests? passed|failed|Error|Exception"
       - name: Plugin and fake camera log
         if: always()
         shell: bash
@@ -458,3 +475,4 @@ jobs:
           grep -E "camera_desktop/windows|stream-format-test|error C[0-9]|error LNK|warning C[0-9]" e2e.log | tail -120 || true
           grep -E "camera_desktop/windows|yuv420-test|error C[0-9]|error LNK|warning C[0-9]" e2e-yuv420.log | tail -120 || true
           grep -E "camera_desktop/windows|capture-format|error C[0-9]|error LNK|warning C[0-9]" e2e-capture-format.log | tail -200 || true
+          grep -E "camera_desktop/windows|preset-size|error C[0-9]|error LNK|warning C[0-9]" e2e-preset-size.log | tail -200 || true

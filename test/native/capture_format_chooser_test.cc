@@ -1,6 +1,9 @@
 // Unit tests for capture_format_chooser.h (CameraDesktopSettings.captureFormat
 // on Linux and Windows): common encoding names, grouping a camera's modes
-// into formats, the rate a format runs at, and the format a request selects.
+// into formats, the rate a format runs at, the format a request selects, and
+// the size a ResolutionPreset selects (the rule macOS's
+// CaptureFormatChooser.presetFormat shares; RunnerTests.swift checks it on
+// the same cameras).
 // The header is plain C++ and the same in linux/ and windows/, so CI builds
 // this test against each. From the repo root (CI does this in the
 // test-native-linux and test-native-windows jobs):
@@ -22,10 +25,13 @@ using capture_format::FourCC;
 using capture_format::Format;
 using capture_format::GroupModes;
 using capture_format::Mode;
+using capture_format::PresetMaxHeight;
+using capture_format::PresetMode;
 using capture_format::RateRange;
 using capture_format::Request;
 using capture_format::RequestedFormat;
 using capture_format::RunRate;
+using capture_format::SizeRate;
 using capture_format::SupportsRate;
 
 namespace {
@@ -237,6 +243,90 @@ static void TheFakeCamerasChoices() {
   CHECK(RequestedFormat(formats, MakeRequest(320, 240, "nv12"), 0) == -1);
 }
 
+// The heights from the camera_platform_interface docs, by the Dart index.
+static void PresetHeights() {
+  CHECK(PresetMaxHeight(0) == 240);
+  CHECK(PresetMaxHeight(1) == 480);
+  CHECK(PresetMaxHeight(2) == 720);
+  CHECK(PresetMaxHeight(3) == 1080);
+  CHECK(PresetMaxHeight(4) == 2160);
+  CHECK(PresetMaxHeight(5) == UINT32_MAX);
+  CHECK(PresetMaxHeight(99) == UINT32_MAX);
+  CHECK(PresetMaxHeight(-1) == UINT32_MAX);
+}
+
+static int Preset(const std::vector<SizeRate>& modes, int preset) {
+  return PresetMode(modes, PresetMaxHeight(preset),
+                    capture_format::kPresetMinRate);
+}
+
+// A 4K camera, in its own order: a slow 12 MP mode, a portrait mode, a 4:3
+// mode between 1080p and 2160p, and 1080p twice (the second faster).
+static std::vector<SizeRate> FourKCamera() {
+  return {
+      {3840, 2160, 30},  // 0
+      {1920, 1080, 30},  // 1
+      {1920, 1080, 60},  // 2
+      {1280, 720, 30},   // 3
+      {1080, 1920, 30},  // 4: portrait
+      {1920, 1440, 30},  // 5
+      {640, 480, 30},    // 6
+      {4000, 3000, 10},  // 7: below 15 fps
+      {320, 240, 30},    // 8
+      {160, 120, 30},    // 9
+  };
+}
+
+static void EveryPresetOnA4KCamera() {
+  const std::vector<SizeRate> cam = FourKCamera();
+  CHECK(Preset(cam, 0) == 8);  // low: 320x240
+  CHECK(Preset(cam, 1) == 6);  // medium: 640x480
+  CHECK(Preset(cam, 2) == 3);  // high: 1280x720
+  CHECK(Preset(cam, 3) == 2);  // veryHigh: 1920x1080 at its 60 fps
+  CHECK(Preset(cam, 4) == 0);  // ultraHigh: 3840x2160, taller than 1920x1440
+  // max: 4000x3000 is below 15 fps, so 3840x2160.
+  CHECK(Preset(cam, 5) == 0);
+  CHECK(Preset(cam, 99) == 0);
+}
+
+static void TallerThenWider() {
+  // The same height: the wider. 1440x1080 before 1920x1080 in the list.
+  CHECK(Preset({{1440, 1080, 30}, {1920, 1080, 30}}, 3) == 1);
+  // Taller beats wider: 1920x1440 over 2560x1080 for max.
+  CHECK(Preset({{2560, 1080, 30}, {1920, 1440, 30}}, 5) == 1);
+}
+
+static void TheFirstAmongEqualModes() {
+  CHECK(Preset({{1280, 720, 30}, {1280, 720, 30}}, 2) == 0);
+  // The same size: the highest rate, wherever it is.
+  CHECK(Preset({{1280, 720, 15}, {1280, 720, 30}, {1280, 720, 30}}, 2) == 1);
+}
+
+static void FallBacksWhenNothingFits() {
+  // Only slow modes within the height: the biggest of them.
+  CHECK(Preset({{4000, 3000, 10}, {2000, 1500, 5}}, 5) == 0);
+  CHECK(Preset({{640, 480, 30}, {320, 240, 10}}, 0) == 1);
+  // Nothing within the height: the smallest.
+  CHECK(Preset({{1280, 720, 30}, {640, 480, 30}, {1920, 1080, 30}}, 0) == 1);
+  // The smallest is the shortest, then the narrowest.
+  CHECK(Preset({{720, 480, 30}, {640, 480, 30}}, 0) == 1);
+  // Unknown rates (0) still count, at the second step.
+  CHECK(Preset({{1280, 720, 0}}, 2) == 0);
+  CHECK(Preset({}, 5) == -1);
+}
+
+static void OnlyLandscapeModesCount() {
+  // max would otherwise pick the taller portrait or square mode.
+  CHECK(Preset({{1280, 720, 30}, {720, 1280, 30}}, 5) == 0);
+  CHECK(Preset({{1440, 1440, 30}, {1280, 720, 30}}, 5) == 1);
+  // Even when nothing landscape fits: the smallest landscape mode.
+  CHECK(Preset({{1280, 720, 30}, {240, 320, 30}}, 0) == 0);
+  // A camera with no landscape modes: all of them count.
+  CHECK(Preset({{1080, 1920, 30}, {720, 1280, 30}}, 5) == 0);
+  CHECK(Preset({{1080, 1920, 30}, {720, 1280, 30}}, 3) == 1);
+  CHECK(Preset({{1080, 1920, 30}, {1440, 1440, 30}}, 0) == 1);
+}
+
 int main() {
   CommonEncodingNames();
   FourCharacterCodes();
@@ -247,5 +337,11 @@ int main() {
   RatesAsForMediaSettingsFps();
   ModesAreGroupedIntoFormatsInTheirOrder();
   TheFakeCamerasChoices();
+  PresetHeights();
+  EveryPresetOnA4KCamera();
+  TallerThenWider();
+  TheFirstAmongEqualModes();
+  FallBacksWhenNothingFits();
+  OnlyLandscapeModesCount();
   return FinishTests("capture_format_chooser_test");
 }

@@ -18,16 +18,6 @@ struct ResolutionInfo {
   int max_fps;               // Best framerate at this resolution
 };
 
-// Resolution preset indices (matches Dart ResolutionPreset enum order).
-enum ResolutionPreset {
-  kLow = 0,       // <= 240p
-  kMedium = 1,    // <= 480p
-  kHigh = 2,      // <= 720p
-  kVeryHigh = 3,  // <= 1080p
-  kUltraHigh = 4, // <= 2160p
-  kMax = 5,       // Highest available
-};
-
 class DeviceEnumerator {
  public:
   // Scans /dev/video* and returns capture-capable devices, deduplicated by
@@ -39,9 +29,10 @@ class DeviceEnumerator {
   static std::vector<ResolutionInfo> EnumerateResolutions(
       const std::string& device_path);
 
-  // Picks the best resolution for a given preset from the list of supported
-  // resolutions. Returns the highest resolution whose height fits within
-  // the preset ceiling, with at least 15 FPS.
+  // Picks the resolution a ResolutionPreset index selects, by the rule all
+  // three platforms share (capture_format::PresetMode): the biggest within
+  // the preset's height at 15 fps or more, else at any rate, else the
+  // smallest.
   static ResolutionInfo SelectResolution(
       const std::vector<ResolutionInfo>& resolutions,
       int preset);

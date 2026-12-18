@@ -33,15 +33,6 @@ class RunnerTests: XCTestCase {
     XCTAssertEqual(deviceId, "ABC123")
   }
 
-  func testSessionPresetMapping() {
-    XCTAssertEqual(DeviceEnumerator.sessionPreset(for: 0), .low)
-    XCTAssertEqual(DeviceEnumerator.sessionPreset(for: 1), .medium)
-    XCTAssertEqual(DeviceEnumerator.sessionPreset(for: 2), .high)
-    XCTAssertEqual(DeviceEnumerator.sessionPreset(for: 3), .hd1280x720)
-    XCTAssertEqual(DeviceEnumerator.sessionPreset(for: 4), .hd1920x1080)
-    XCTAssertEqual(DeviceEnumerator.sessionPreset(for: 5), .hd1920x1080)
-  }
-
   func testPhotoPathGeneration() {
     let path = PhotoHandler.generatePath(cameraId: 42)
     XCTAssertTrue(path.contains("camera_desktop_42_"))
@@ -1030,5 +1021,119 @@ class CaptureFormatChooserTests: XCTestCase {
     XCTAssertEqual(ranges ?? [], [["min": 60, "max": 60], ["min": 30, "max": 30]])
     // No common name: no encoding key.
     XCTAssertNil(CaptureFormatChooser.map(formats[4])["encoding"])
+  }
+}
+
+/// ResolutionPreset: the format each preset selects
+/// (CaptureFormatChooser.presetFormat), by the rule Linux and Windows share.
+/// test/native/capture_format_chooser_test.cc checks capture_format::PresetMode
+/// on the same cameras.
+class PresetFormatTests: XCTestCase {
+  typealias C = CaptureFormatChooser.Candidate
+
+  func c(_ width: Int32, _ height: Int32, _ maxRate: Double,
+         _ raw: String = "420v") -> C {
+    C(width: width, height: height, rawEncoding: raw,
+      frameRateRanges: [(min: 1, max: maxRate)])
+  }
+
+  func choose(_ formats: [C], _ preset: Int, frameRate: Double? = nil) -> Int? {
+    CaptureFormatChooser.presetFormat(formats, preset: preset, frameRate: frameRate)
+  }
+
+  /// A 4K camera, in its own order: a slow 12 MP format, a portrait format,
+  /// a 4:3 format between 1080p and 2160p, and 1080p twice (the second
+  /// faster).
+  lazy var fourK: [C] = [
+    c(3840, 2160, 30),  // 0
+    c(1920, 1080, 30),  // 1
+    c(1920, 1080, 60, "yuvs"),  // 2
+    c(1280, 720, 30),  // 3
+    c(1080, 1920, 30),  // 4: portrait
+    c(1920, 1440, 30),  // 5
+    c(640, 480, 30),  // 6
+    c(4000, 3000, 10),  // 7: below 15 fps
+    c(320, 240, 30),  // 8
+    c(160, 120, 30),  // 9
+  ]
+
+  func testPresetHeights() {
+    let expected: [Int: Int32] = [0: 240, 1: 480, 2: 720, 3: 1080, 4: 2160]
+    for (preset, height) in expected {
+      XCTAssertEqual(CaptureFormatChooser.presetMaxHeight(preset), height)
+    }
+    XCTAssertEqual(CaptureFormatChooser.presetMaxHeight(5), Int32.max)
+    XCTAssertEqual(CaptureFormatChooser.presetMaxHeight(99), Int32.max)
+  }
+
+  func testEveryPresetOnA4KCamera() {
+    XCTAssertEqual(choose(fourK, 0), 8)  // low: 320x240
+    XCTAssertEqual(choose(fourK, 1), 6)  // medium: 640x480
+    XCTAssertEqual(choose(fourK, 2), 3)  // high: 1280x720
+    XCTAssertEqual(choose(fourK, 3), 2)  // veryHigh: 1920x1080 at its 60 fps
+    XCTAssertEqual(choose(fourK, 4), 0)  // ultraHigh: 3840x2160
+    // max: 4000x3000 is below 15 fps, so 3840x2160 (it was 1920x1080).
+    XCTAssertEqual(choose(fourK, 5), 0)
+    XCTAssertEqual(choose(fourK, 99), 0)
+  }
+
+  func testAFrameRateSelectsAmongFormatsOfTheSize() {
+    // The first of the size that supports it...
+    XCTAssertEqual(choose(fourK, 3, frameRate: 30), 1)
+    XCTAssertEqual(choose(fourK, 3, frameRate: 60), 2)
+    // ...else the fastest. The size never changes.
+    XCTAssertEqual(choose(fourK, 3, frameRate: 120), 2)
+    XCTAssertEqual(choose(fourK, 5, frameRate: 60), 0)
+  }
+
+  func testTallerThenWider() {
+    XCTAssertEqual(choose([c(1440, 1080, 30), c(1920, 1080, 30)], 3), 1)
+    XCTAssertEqual(choose([c(2560, 1080, 30), c(1920, 1440, 30)], 5), 1)
+  }
+
+  func testTheFirstAmongEqualFormats() {
+    XCTAssertEqual(choose([c(1280, 720, 30), c(1280, 720, 30)], 2), 0)
+    XCTAssertEqual(
+      choose([c(1280, 720, 15), c(1280, 720, 30), c(1280, 720, 30)], 2), 1)
+    // The highest rate of any range counts.
+    let ranges = C(width: 1280, height: 720, rawEncoding: "420v",
+                   frameRateRanges: [(min: 1, max: 10), (min: 20, max: 30)])
+    XCTAssertEqual(choose([c(1280, 720, 15), ranges], 2), 1)
+  }
+
+  func testFallBacksWhenNothingFits() {
+    // Only slow formats within the height: the biggest of them.
+    XCTAssertEqual(choose([c(4000, 3000, 10), c(2000, 1500, 5)], 5), 0)
+    XCTAssertEqual(choose([c(640, 480, 30), c(320, 240, 10)], 0), 1)
+    // Nothing within the height: the smallest.
+    XCTAssertEqual(choose([c(1280, 720, 30), c(640, 480, 30), c(1920, 1080, 30)], 0), 1)
+    XCTAssertEqual(choose([c(720, 480, 30), c(640, 480, 30)], 0), 1)
+    // A format without rates still counts, at the second step.
+    let noRates = C(width: 1280, height: 720, rawEncoding: "420v", frameRateRanges: [])
+    XCTAssertEqual(choose([noRates], 2), 0)
+    XCTAssertNil(choose([], 5))
+  }
+
+  func testOnlyLandscapeFormatsCount() {
+    // max would otherwise pick the taller portrait or square format.
+    XCTAssertEqual(choose([c(1280, 720, 30), c(720, 1280, 30)], 5), 0)
+    XCTAssertEqual(choose([c(1440, 1440, 30), c(1280, 720, 30)], 5), 1)
+    XCTAssertEqual(choose([c(1280, 720, 30), c(240, 320, 30)], 0), 0)
+    // A camera with no landscape formats: all of them count.
+    XCTAssertEqual(choose([c(1080, 1920, 30), c(720, 1280, 30)], 5), 0)
+    XCTAssertEqual(choose([c(1080, 1920, 30), c(720, 1280, 30)], 3), 1)
+    XCTAssertEqual(choose([c(1080, 1920, 30), c(1440, 1440, 30)], 0), 1)
+  }
+
+  /// A camera whose smallest landscape format is 1280x720 (with square and
+  /// portrait ones, like a Center Stage camera): low and medium fall back to
+  /// 1280x720, as nothing is that short, and max is 1080p.
+  func testA1080pCamera() {
+    let mac = [c(1920, 1080, 30), c(1280, 720, 30), c(1552, 1552, 30), c(1080, 1920, 30)]
+    XCTAssertEqual(choose(mac, 0), 1)
+    XCTAssertEqual(choose(mac, 1), 1)
+    XCTAssertEqual(choose(mac, 2), 1)
+    XCTAssertEqual(choose(mac, 3), 0)
+    XCTAssertEqual(choose(mac, 5), 0)
   }
 }

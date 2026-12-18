@@ -1,5 +1,7 @@
 #include "device_enumerator.h"
 
+#include "capture_format_chooser.h"
+
 #include <fcntl.h>
 #include <glib.h>
 #include <linux/videodev2.h>
@@ -11,31 +13,11 @@
 #include <set>
 
 static const int kMaxDeviceIndex = 64;
-static const int kMinFps = 15;
 
 // Standard resolutions to probe when the device reports stepwise/continuous
 // frame sizes instead of discrete sizes.
 static const int kStandardHeights[] = {240, 480, 720, 1080, 2160};
 static const int kStandardWidths[] = {320, 640, 1280, 1920, 3840};
-
-// Maximum height per resolution preset.
-static int MaxHeightForPreset(int preset) {
-  switch (preset) {
-    case ResolutionPreset::kLow:
-      return 240;
-    case ResolutionPreset::kMedium:
-      return 480;
-    case ResolutionPreset::kHigh:
-      return 720;
-    case ResolutionPreset::kVeryHigh:
-      return 1080;
-    case ResolutionPreset::kUltraHigh:
-      return 2160;
-    case ResolutionPreset::kMax:
-    default:
-      return 99999;
-  }
-}
 
 // Queries the maximum FPS for a given format and resolution via
 // VIDIOC_ENUM_FRAMEINTERVALS. Returns 0 if it cannot be determined.
@@ -289,30 +271,21 @@ bool DeviceEnumerator::SupportsMjpeg(const std::string& device_path,
 ResolutionInfo DeviceEnumerator::SelectResolution(
     const std::vector<ResolutionInfo>& resolutions,
     int preset) {
-  int max_height = MaxHeightForPreset(preset);
-
-  // Find the highest resolution that fits within the preset ceiling and
-  // has at least kMinFps. Resolutions are sorted descending.
+  // The same rule as macOS and Windows (capture_format::PresetMode).
+  std::vector<capture_format::SizeRate> sizes;
+  sizes.reserve(resolutions.size());
   for (const auto& r : resolutions) {
-    if (r.height <= max_height && r.max_fps >= kMinFps) {
-      g_info("[camera_desktop] SelectResolution(preset=%d): primary match"
-             " %dx%d@%dfps", preset, r.width, r.height, r.max_fps);
-      return r;
-    }
+    sizes.push_back({static_cast<uint32_t>(r.width),
+                     static_cast<uint32_t>(r.height),
+                     static_cast<double>(r.max_fps)});
   }
-  // Fallback: relax FPS requirement.
-  for (const auto& r : resolutions) {
-    if (r.height <= max_height) {
-      g_info("[camera_desktop] SelectResolution(preset=%d): relaxed-FPS"
-             " fallback %dx%d@%dfps", preset, r.width, r.height, r.max_fps);
-      return r;
-    }
-  }
-  // Absolute fallback: return the lowest resolution available.
-  if (!resolutions.empty()) {
-    const auto& r = resolutions.back();
-    g_info("[camera_desktop] SelectResolution(preset=%d): lowest-available"
-           " fallback %dx%d@%dfps", preset, r.width, r.height, r.max_fps);
+  const int i = capture_format::PresetMode(
+      sizes, capture_format::PresetMaxHeight(preset),
+      capture_format::kPresetMinRate);
+  if (i >= 0) {
+    const auto& r = resolutions[static_cast<size_t>(i)];
+    g_info("[camera_desktop] SelectResolution(preset=%d): %dx%d@%dfps",
+           preset, r.width, r.height, r.max_fps);
     return r;
   }
   // No resolutions found, return a default and let GStreamer negotiate.
