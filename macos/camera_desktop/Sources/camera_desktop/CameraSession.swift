@@ -162,25 +162,11 @@ class CameraSession: NSObject {
         }
         videoDevice = device
 
-        // Select preset based on what the device actually supports.
-        let desiredPreset = DeviceEnumerator.sessionPreset(for: config.resolutionPreset)
-        let fallbackPresets: [AVCaptureSession.Preset] = [.hd1920x1080, .hd1280x720, .high, .medium]
-        var chosenPreset: AVCaptureSession.Preset = .medium
-        if device.supportsSessionPreset(desiredPreset) && session.canSetSessionPreset(desiredPreset) {
-            chosenPreset = desiredPreset
-        } else {
-            for fp in fallbackPresets {
-                if device.supportsSessionPreset(fp) && session.canSetSessionPreset(fp) {
-                    chosenPreset = fp
-                    break
-                }
-            }
-        }
-        session.sessionPreset = chosenPreset
-        // An explicit capture format replaces the preset's choice. A small
-        // preset such as .low can throttle a large format's frame rate, and
-        // .high limits none.
-        if captureFormatRequest != nil && session.canSetSessionPreset(.high) {
+        // The resolution preset, or a capture format request, selects one of
+        // the device's own formats below; the session preset only matters
+        // until then. A small session preset such as .low can throttle a
+        // large format's frame rate, and .high limits none.
+        if session.canSetSessionPreset(.high) {
             session.sessionPreset = .high
         }
 
@@ -205,7 +191,7 @@ class CameraSession: NSObject {
             guard canAdd else {
                 DispatchQueue.main.async {
                     result(FlutterError(code: "input_failed",
-                                        message: "canAddInput returned false for device=\(device.uniqueID) preset=\(chosenPreset.rawValue) format=\(self.pixelFormatName)",
+                                        message: "canAddInput returned false for device=\(device.uniqueID) preset=\(self.config.resolutionPreset) format=\(self.pixelFormatName)",
                                         details: nil))
                 }
                 return
@@ -248,7 +234,7 @@ class CameraSession: NSObject {
         guard canAddOutput else {
             DispatchQueue.main.async {
                 result(FlutterError(code: "output_failed",
-                                    message: "canAddOutput returned false for device=\(device.uniqueID) preset=\(chosenPreset.rawValue) format=\(self.pixelFormatName)",
+                                    message: "canAddOutput returned false for device=\(device.uniqueID) preset=\(self.config.resolutionPreset) format=\(self.pixelFormatName)",
                                     details: nil))
             }
             return
@@ -256,18 +242,20 @@ class CameraSession: NSObject {
         session.addOutput(vOutput)
         videoOutput = vOutput
 
-        // macOS keeps the device's active format (1920x1080 on a MacBook Pro
-        // camera) whatever the session preset, and frames arrive at that size.
-        // Select the smallest landscape native format that covers the preset,
-        // and ask the output for the preset's exact size where none matches.
+        // Select the device format the request asks for, else the one the
+        // resolution preset selects (CaptureFormatChooser.presetFormat, the
+        // same rule as Linux and Windows), and deliver frames at its own
+        // size. macOS otherwise keeps the device's active format whatever
+        // the session preset.
         var heldForFormat = false
         // The frame rate to run at: the request's, else MediaSettings.fps.
         let frameRate = captureFormatRequest?.frameRate ?? config.requestedFps
+        let candidates = device.formats.map(CaptureFormatChooser.candidate)
+        let chosenFormat: Int?
         if let request = captureFormatRequest {
-            // Exactly the requested format, delivered at its own size.
+            // Exactly the requested format.
             guard let i = CaptureFormatChooser.requestedFormat(
-                device.formats.map(CaptureFormatChooser.candidate), request,
-                frameRate: frameRate) else {
+                candidates, request, frameRate: frameRate) else {
                 let encoding = (request.rawEncoding ?? request.encoding).map { " \($0)" } ?? ""
                 DispatchQueue.main.async {
                     result(FlutterError(
@@ -278,9 +266,18 @@ class CameraSession: NSObject {
                 }
                 return
             }
+            chosenFormat = i
+        } else {
+            chosenFormat = CaptureFormatChooser.presetFormat(
+                candidates, preset: config.resolutionPreset, frameRate: frameRate)
+        }
+        selectFormat: if let i = chosenFormat {
             do {
                 try device.lockForConfiguration()
             } catch {
+                // A preset keeps the device's current format; a request
+                // can't be met without the lock.
+                if captureFormatRequest == nil { break selectFormat }
                 let message = error.localizedDescription
                 DispatchQueue.main.async {
                     result(FlutterError(code: "capture_format_failed",
@@ -297,25 +294,6 @@ class CameraSession: NSObject {
                 kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
                 kCVPixelBufferWidthKey as String: Int(dims.width),
                 kCVPixelBufferHeightKey as String: Int(dims.height),
-            ]
-        } else if let target = DeviceEnumerator.targetDimensions(for: chosenPreset) {
-            let fitting = device.formats.filter {
-                let dims = CMVideoFormatDescriptionGetDimensions($0.formatDescription)
-                return dims.width >= dims.height && dims.width >= target.width && dims.height >= target.height
-            }
-            let area: (AVCaptureDevice.Format) -> Int32 = {
-                let dims = CMVideoFormatDescriptionGetDimensions($0.formatDescription)
-                return dims.width * dims.height
-            }
-            if let best = fitting.min(by: { area($0) < area($1) }),
-               (try? device.lockForConfiguration()) != nil {
-                device.activeFormat = best
-                heldForFormat = true
-            }
-            vOutput.videoSettings = [
-                kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
-                kCVPixelBufferWidthKey as String: Int(target.width),
-                kCVPixelBufferHeightKey as String: Int(target.height),
             ]
         }
 

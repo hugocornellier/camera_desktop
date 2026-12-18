@@ -1,5 +1,6 @@
 // Unit tests for windows/frame_rate_selection.h, the choice of the camera's
-// media type from the resolution preset and MediaSettings.fps. The header is
+// media type from the resolution preset (the rule all platforms share, see
+// capture_format_chooser_test.cc) and MediaSettings.fps. The header is
 // plain C++, so this also builds on macOS/Linux. From the repo root (CI does
 // this in the test-native-windows and test-native-linux jobs):
 //   cl /std:c++17 /W4 /WX /EHsc /utf-8 /Iwindows /Itest\native
@@ -83,17 +84,21 @@ static std::vector<Mode> Webcam() {
   };
 }
 
-static void NotPassedKeepsTheOldChoice() {
+static void NotPassedTakesThePresetsMode() {
   const auto modes = Webcam();
   // Biggest size within the preset, then its highest rate (min 15 fps).
   CHECK(SelectMode(modes, 1080, 15, 0) == 0);    // 1920x1080@30
   CHECK(SelectMode(modes, 720, 15, 0) == 2);     // 1280x720@60
   CHECK(SelectMode(modes, 480, 15, 0) == 9);     // 640x480@60
   CHECK(SelectMode(modes, 240, 15, 0) == 10);    // 320x240@30
-  CHECK(SelectMode(modes, 100, 15, 0) == -1);    // nothing that small
-  // The record stream's old call: min fps = encoder rate (30 by default).
+  // Nothing that small: the smallest, 320x240.
+  CHECK(SelectMode(modes, 100, 15, 0) == 10);
+  CHECK(SelectMode(modes, 0xFFFFFFFF, 15, 0) == 0);  // max: 1920x1080@30
+  // The record stream: min fps = encoder rate (30 by default).
   CHECK(SelectMode(modes, 1080, 30, 0) == 0);
   CHECK(SelectMode(modes, 1080, 60, 0) == 2);    // 1280x720@60
+  // Nothing reaches the rate: the biggest size, at its highest rate.
+  CHECK(SelectMode(modes, 1080, 120, 0) == 0);
   CHECK(SelectMode({}, 1080, 15, 0) == -1);
 }
 
@@ -114,7 +119,8 @@ static void RequestKeepsTheSizeAndSetsTheRate() {
   // Only rates of the selected size count: 320x240 has only 30.
   CHECK(SelectMode(modes, 240, 15, 60) == 10);
   CHECK(SelectMode(modes, 240, 15, 15) == 10);
-  CHECK(SelectMode(modes, 100, 15, 30) == -1);
+  // The smallest size when nothing fits, at the requested rate.
+  CHECK(SelectMode(modes, 100, 15, 30) == 10);
 }
 
 static void NtscModes() {
@@ -128,18 +134,23 @@ static void NtscModes() {
   CHECK(SelectMode(modes, 720, 15, 24) == 2);    // highest below 24
 }
 
-static void OldSizeComparisonIsKept() {
-  // The plugin's comparison takes a later mode that is wider OR taller, so
-  // with odd sizes the order matters; requests keep whatever size it picks.
+static void TallerThenWider() {
+  // The tallest size wins, then the widest: 640x480 over 800x400 and
+  // 1000x400, wherever they are in the list.
   const std::vector<Mode> modes = {
-      {640, 480, 30}, {800, 400, 30}, {800, 400, 15}, {640, 480, 60}};
-  // 800x400 replaces 640x480@30 (wider), then 640x480@60 replaces it
-  // (taller): the old loop ends on 640x480@60.
-  CHECK(SelectMode(modes, 1080, 15, 0) == 3);
-  // That size offers 30 and 60: 15 gives the lowest, 30 (not 800x400@15).
-  CHECK(SelectMode(modes, 1080, 15, 15) == 0);
-  CHECK(SelectMode(modes, 1080, 15, 30) == 0);
-  CHECK(SelectMode(modes, 1080, 15, 60) == 3);
+      {800, 400, 30}, {640, 480, 30}, {1000, 400, 60}, {640, 480, 15}};
+  CHECK(SelectMode(modes, 1080, 15, 0) == 1);
+  // Requests keep that size: 640x480 offers 30 and 15.
+  CHECK(SelectMode(modes, 1080, 15, 15) == 3);
+  CHECK(SelectMode(modes, 1080, 15, 60) == 1);
+  // Within 400 high: the wider, 1000x400.
+  CHECK(SelectMode(modes, 400, 15, 0) == 2);
+}
+
+static void OnlyLandscapeModesCount() {
+  const std::vector<Mode> modes = {
+      {1280, 720, 30}, {720, 1280, 30}, {1440, 1440, 30}};
+  CHECK(SelectMode(modes, 0xFFFFFFFF, 15, 0) == 0);
 }
 
 int main() {
@@ -148,9 +159,10 @@ int main() {
   RequestAboveAll();
   RequestBelowAll();
   NoRates();
-  NotPassedKeepsTheOldChoice();
+  NotPassedTakesThePresetsMode();
   RequestKeepsTheSizeAndSetsTheRate();
   NtscModes();
-  OldSizeComparisonIsKept();
+  TallerThenWider();
+  OnlyLandscapeModesCount();
   return FinishTests("windows_frame_rate_selection_test");
 }
