@@ -929,7 +929,7 @@ void Camera::StartVideoRecording(FlMethodCall* method_call) {
     return;
   }
 
-  // Set up the recording branch on first use.
+  // Choose the encoder and settings; StartRecording builds the branch.
   if (!record_handler_->is_recording()) {
     GError* error = nullptr;
     // H-2: load actual dimensions atomically, they are written from the
@@ -950,10 +950,6 @@ void Camera::StartVideoRecording(FlMethodCall* method_call) {
           nullptr);
       if (error) g_error_free(error);
       return;
-    }
-    if (config_.enable_audio && !record_handler_->has_audio()) {
-      SendError("Audio recording was requested but audio setup failed. "
-                "Recording will continue without audio.");
     }
   }
 
@@ -979,6 +975,10 @@ void Camera::StartVideoRecording(FlMethodCall* method_call) {
   }
 
   g_free(tmp_path);
+  if (config_.enable_audio && !record_handler_->has_audio()) {
+    SendError("Audio recording was requested but audio setup failed. "
+              "Recording will continue without audio.");
+  }
   fl_method_call_respond_success(method_call, fl_value_new_null(), nullptr);
 }
 
