@@ -27,52 +27,56 @@ static const char* kAudioEncoderCandidates[] = {
 };
 static const int kNumAudioEncoderCandidates = 4;
 
-RecordHandler::RecordHandler()
-    : pipeline_(nullptr),
-      tee_(nullptr),
-      queue_(nullptr),
-      valve_(nullptr),
-      videoconvert_(nullptr),
-      encoder_(nullptr),
-      h264parse_(nullptr),
-      muxer_(nullptr),
-      filesink_(nullptr),
-      audio_source_(nullptr),
-      audio_convert_(nullptr),
-      audio_resample_(nullptr),
-      audio_encoder_(nullptr),
-      audio_queue_(nullptr),
-      audio_valve_(nullptr),
-      is_recording_(false),
-      is_setup_(false),
-      has_audio_(false),
-      pending_stop_call_(nullptr) {}
+static bool HasFactory(const char* name) {
+  GstElementFactory* factory = gst_element_factory_find(name);
+  if (!factory) return false;
+  gst_object_unref(factory);
+  return true;
+}
+
+struct RecordHandler::StopData {
+  FlMethodCall* method_call;  // Ref held.
+  std::string output_path;
+  std::string container;
+  std::string video_codec;
+  std::string audio_codec;
+};
+
+RecordHandler::RecordHandler() = default;
 
 RecordHandler::~RecordHandler() {
-  if (pending_stop_call_) {
-    g_object_unref(pending_stop_call_);
-    pending_stop_call_ = nullptr;
+  // The camera's pipeline is stopped before its RecordHandler goes, so no
+  // streaming thread can add a new idle source now.
+  // Destroying a source that already ran is a no-op.
+  GSource* source = stop_source_.exchange(nullptr);
+  if (source) {
+    g_source_destroy(source);
+    g_source_unref(source);
   }
+  if (pending_stop_) {
+    g_autoptr(FlValue) details = fl_value_new_null();
+    fl_method_call_respond_error(pending_stop_->method_call,
+                                 "recording_stop_failed",
+                                 "Camera closed before the recording was "
+                                 "finalized",
+                                 details, nullptr);
+    g_object_unref(pending_stop_->method_call);
+    delete pending_stop_;
+    pending_stop_ = nullptr;
+  }
+  RemoveBranch();
 }
 
 std::string RecordHandler::DetectEncoder() {
   for (int i = 0; i < kNumEncoderCandidates; i++) {
-    GstElementFactory* factory =
-        gst_element_factory_find(kEncoderCandidates[i]);
-    if (factory) {
-      gst_object_unref(factory);
-      return kEncoderCandidates[i];
-    }
+    if (HasFactory(kEncoderCandidates[i])) return kEncoderCandidates[i];
   }
   return "";
 }
 
 std::string RecordHandler::DetectAudioEncoder() {
   for (int i = 0; i < kNumAudioEncoderCandidates; i++) {
-    GstElementFactory* factory =
-        gst_element_factory_find(kAudioEncoderCandidates[i]);
-    if (factory) {
-      gst_object_unref(factory);
+    if (HasFactory(kAudioEncoderCandidates[i])) {
       return kAudioEncoderCandidates[i];
     }
   }
@@ -80,11 +84,9 @@ std::string RecordHandler::DetectAudioEncoder() {
 }
 
 bool RecordHandler::Setup(GstElement* pipeline, GstElement* tee,
-                          int width, int height, int fps, int video_bitrate,
-                          int audio_bitrate, bool enable_audio,
-                          GError** error) {
-  if (is_setup_) return true;
-
+                          int /*width*/, int /*height*/, int /*fps*/,
+                          int video_bitrate, int audio_bitrate,
+                          bool enable_audio, GError** error) {
   encoder_name_ = DetectEncoder();
   if (encoder_name_.empty()) {
     g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
@@ -92,46 +94,55 @@ bool RecordHandler::Setup(GstElement* pipeline, GstElement* tee,
                 "(x264enc) or gstreamer1.0-vaapi (vaapih264enc).");
     return false;
   }
-
-  pipeline_ = pipeline;
-  tee_ = tee;
-
-  // Create video recording branch elements.
-  queue_ = gst_element_factory_make("queue", "rec_queue");
-  valve_ = gst_element_factory_make("valve", "rec_valve");
-  videoconvert_ = gst_element_factory_make("videoconvert", "rec_convert");
-  encoder_ = gst_element_factory_make(encoder_name_.c_str(), "rec_encoder");
-  h264parse_ = gst_element_factory_make("h264parse", "rec_h264parse");
-
-  // H-6: prefer mp4mux so the output file is a genuine MP4 container.
-  // Fall back to matroskamux if mp4mux is unavailable; the output extension
-  // is set accordingly in camera.cc so the container and extension always match.
-  muxer_ = gst_element_factory_make("mp4mux", "rec_mux");
-  if (!muxer_) {
-    muxer_ = gst_element_factory_make("matroskamux", "rec_mux");
-    using_matroskamux_ = true;
+  if (!HasFactory("h264parse")) {
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                "Failed to create recording pipeline elements: h264parse is "
+                "missing. Install gstreamer1.0-plugins-bad.");
+    return false;
+  }
+  // H-6: prefer mp4mux so the output file is a genuine MP4 container. Fall
+  // back to matroskamux if mp4mux is unavailable; output_extension() follows.
+  using_matroskamux_ = !HasFactory("mp4mux");
+  if (using_matroskamux_ && !HasFactory("matroskamux")) {
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                "Failed to create recording pipeline elements: no muxer "
+                "(mp4mux or matroskamux).");
+    return false;
   }
 
-  filesink_ = gst_element_factory_make("filesink", "rec_filesink");
+  setup_pipeline_ = pipeline;
+  setup_tee_ = tee;
+  video_bitrate_ = video_bitrate;
+  audio_bitrate_ = audio_bitrate;
+  enable_audio_ = enable_audio;
+  return true;
+}
 
-  if (!queue_ || !valve_ || !videoconvert_ || !encoder_ || !h264parse_ ||
-      !muxer_ || !filesink_) {
+GstElement* RecordHandler::Add(const char* factory, const char* name) {
+  GstElement* element = gst_element_factory_make(factory, name);
+  if (!element) return nullptr;
+  gst_bin_add(GST_BIN(pipeline_), element);
+  elements_.push_back(element);
+  return element;
+}
+
+bool RecordHandler::BuildVideoBranch(const std::string& output_path,
+                                     GError** error) {
+  queue_ = Add("queue", "rec_queue");
+  GstElement* convert = Add("videoconvert", "rec_convert");
+  encoder_ = Add(encoder_name_.c_str(), "rec_encoder");
+  GstElement* parse = Add("h264parse", "rec_h264parse");
+  muxer_ = Add(using_matroskamux_ ? "matroskamux" : "mp4mux", "rec_mux");
+  filesink_ = Add("filesink", "rec_filesink");
+  if (!queue_ || !convert || !encoder_ || !parse || !muxer_ || !filesink_) {
     g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
                 "Failed to create recording pipeline elements");
     return false;
   }
 
-  // mp4mux/matroskamux expect byte-stream H.264; encoders link only through
-  // h264parse (also sets stream-format for MP4).
-  g_object_set(h264parse_, "config-interval", 1, nullptr);
-
-  // Configure the valve to start closed (dropping all data).
-  g_object_set(valve_, "drop", TRUE, nullptr);
-
   // H-5: bound the recording queue so the process cannot OOM if the encoder
-  // stalls. Use time-based limiting (3 s) plus a 256 MB hard cap.
-  // leaky=no means backpressure propagates upstream rather than silently
-  // dropping frames, preserving recording integrity.
+  // stalls. leaky=no means backpressure propagates upstream rather than
+  // silently dropping frames, preserving recording integrity.
   g_object_set(queue_,
                "max-size-buffers", (guint)0,
                "max-size-time",    kRecQueueMaxTimeNs,
@@ -139,81 +150,42 @@ bool RecordHandler::Setup(GstElement* pipeline, GstElement* tee,
                "leaky",            (gint)0,  // GST_QUEUE_NO_LEAK
                nullptr);
 
-  // Configure encoder settings based on type.
   if (encoder_name_ == "x264enc") {
     int x264_kbps = 4000;
-    if (video_bitrate > 0) {
-      x264_kbps = video_bitrate / 1000;
+    if (video_bitrate_ > 0) {
+      x264_kbps = video_bitrate_ / 1000;
       if (x264_kbps <= 0) x264_kbps = 1;
     }
     g_object_set(encoder_, "tune", 4 /* zerolatency */, "speed-preset", 2
                  /* superfast */, "bitrate", x264_kbps, nullptr);
   } else if (encoder_name_ == "openh264enc") {
-    int openh264_bps = video_bitrate > 0 ? video_bitrate : 4000000;
+    int openh264_bps = video_bitrate_ > 0 ? video_bitrate_ : 4000000;
     g_object_set(encoder_, "bitrate", openh264_bps, nullptr);
   } else if (encoder_name_ == "vah264enc" || encoder_name_ == "vaapih264enc") {
-    if (video_bitrate > 0) {
-      g_object_set(encoder_, "bitrate", video_bitrate / 1000, nullptr);
+    if (video_bitrate_ > 0) {
+      g_object_set(encoder_, "bitrate", video_bitrate_ / 1000, nullptr);
     }
   }
 
-  // Add all video elements to the pipeline.
-  gst_bin_add_many(GST_BIN(pipeline_), queue_, valve_, videoconvert_,
-                   encoder_, h264parse_, muxer_, filesink_, nullptr);
+  // mp4mux/matroskamux expect byte-stream H.264; encoders link only through
+  // h264parse (also sets stream-format for MP4).
+  g_object_set(parse, "config-interval", 1, nullptr);
 
-  // Link: queue → valve → videoconvert → encoder → h264parse → muxer → filesink
-  if (!gst_element_link_many(queue_, valve_, videoconvert_, encoder_,
-                             h264parse_, muxer_, filesink_, nullptr)) {
+  // The file name is set before the sink leaves NULL. async=false: a sink
+  // added to a running live pipeline must not wait to preroll.
+  g_object_set(filesink_, "location", output_path.c_str(), "async", FALSE,
+               nullptr);
+
+  if (!gst_element_link_many(queue_, convert, encoder_, parse, muxer_,
+                             filesink_, nullptr)) {
     g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
                 "Failed to link recording pipeline elements");
     return false;
   }
-
-  // Link tee to the recording queue.
-  #if GST_CHECK_VERSION(1, 20, 0)
-    GstPad* tee_pad = gst_element_request_pad_simple(tee_, "src_%u");
-  #else
-    GstPad* tee_pad = gst_element_get_request_pad(tee_, "src_%u");
-  #endif
-  GstPad* queue_pad = gst_element_get_static_pad(queue_, "sink");
-  GstPadLinkReturn link_ret = gst_pad_link(tee_pad, queue_pad);
-  gst_object_unref(queue_pad);
-  gst_object_unref(tee_pad);
-
-  if (link_ret != GST_PAD_LINK_OK) {
-    g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                "Failed to link tee to recording branch");
-    return false;
-  }
-
-  // Sync video element states with the pipeline.
-  gst_element_sync_state_with_parent(queue_);
-  gst_element_sync_state_with_parent(valve_);
-  gst_element_sync_state_with_parent(videoconvert_);
-  gst_element_sync_state_with_parent(encoder_);
-  gst_element_sync_state_with_parent(h264parse_);
-  gst_element_sync_state_with_parent(muxer_);
-  gst_element_sync_state_with_parent(filesink_);
-
-  // Set up audio branch if requested.
-  if (enable_audio) {
-    GError* audio_error = nullptr;
-    if (SetupAudioBranch(audio_bitrate, &audio_error)) {
-      has_audio_ = true;
-    } else {
-      // Audio setup failed, log warning but continue without audio.
-      g_warning("Audio setup failed: %s. Recording without audio.",
-                audio_error ? audio_error->message : "unknown error");
-      if (audio_error) g_error_free(audio_error);
-      has_audio_ = false;
-    }
-  }
-
-  is_setup_ = true;
   return true;
 }
 
-bool RecordHandler::SetupAudioBranch(int audio_bitrate, GError** error) {
+bool RecordHandler::BuildAudioBranch(GError** error) {
   audio_encoder_name_ = DetectAudioEncoder();
   if (audio_encoder_name_.empty()) {
     g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
@@ -221,45 +193,28 @@ bool RecordHandler::SetupAudioBranch(int audio_bitrate, GError** error) {
     return false;
   }
 
-  audio_source_ = gst_element_factory_make("autoaudiosrc", "rec_audio_src");
-  audio_convert_ = gst_element_factory_make("audioconvert", "rec_audio_conv");
-  audio_resample_ =
-      gst_element_factory_make("audioresample", "rec_audio_resample");
-  audio_encoder_ = gst_element_factory_make(audio_encoder_name_.c_str(),
-                                             "rec_audio_enc");
-  audio_queue_ = gst_element_factory_make("queue", "rec_audio_queue");
-  audio_valve_ = gst_element_factory_make("valve", "rec_audio_valve");
-
-  if (!audio_source_ || !audio_convert_ || !audio_resample_ ||
-      !audio_encoder_ || !audio_queue_ || !audio_valve_) {
+  audio_source_ = Add("autoaudiosrc", "rec_audio_src");
+  GstElement* queue = Add("queue", "rec_audio_queue");
+  GstElement* convert = Add("audioconvert", "rec_audio_conv");
+  GstElement* resample = Add("audioresample", "rec_audio_resample");
+  audio_encoder_ = Add(audio_encoder_name_.c_str(), "rec_audio_enc");
+  if (!audio_source_ || !queue || !convert || !resample || !audio_encoder_) {
     g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
                 "Failed to create audio pipeline elements");
     return false;
   }
 
-  // Start with audio valve closed.
-  g_object_set(audio_valve_, "drop", TRUE, nullptr);
-
-  if (audio_bitrate > 0) {
-    g_object_set(audio_encoder_, "bitrate", audio_bitrate, nullptr);
+  if (audio_bitrate_ > 0) {
+    g_object_set(audio_encoder_, "bitrate", audio_bitrate_, nullptr);
   }
 
-  // Add audio elements to pipeline.
-  gst_bin_add_many(GST_BIN(pipeline_), audio_source_, audio_queue_,
-                   audio_valve_, audio_convert_, audio_resample_,
-                   audio_encoder_, nullptr);
-
-  // Link: autoaudiosrc → queue → valve → audioconvert → audioresample →
-  // encoder
-  if (!gst_element_link_many(audio_source_, audio_queue_, audio_valve_,
-                             audio_convert_, audio_resample_, audio_encoder_,
-                             nullptr)) {
+  if (!gst_element_link_many(audio_source_, queue, convert, resample,
+                             audio_encoder_, nullptr)) {
     g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
                 "Failed to link audio pipeline elements");
     return false;
   }
 
-  // Link audio encoder to the muxer.
   GstPad* audio_src = gst_element_get_static_pad(audio_encoder_, "src");
   #if GST_CHECK_VERSION(1, 20, 0)
     GstPad* mux_audio_sink =
@@ -272,29 +227,74 @@ bool RecordHandler::SetupAudioBranch(int audio_bitrate, GError** error) {
     g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
                 "Failed to get audio pads for muxer");
     if (audio_src) gst_object_unref(audio_src);
-    if (mux_audio_sink) gst_object_unref(mux_audio_sink);
+    if (mux_audio_sink) {
+      gst_element_release_request_pad(muxer_, mux_audio_sink);
+      gst_object_unref(mux_audio_sink);
+    }
     return false;
   }
 
   GstPadLinkReturn ret = gst_pad_link(audio_src, mux_audio_sink);
   gst_object_unref(audio_src);
-  gst_object_unref(mux_audio_sink);
+  mux_audio_pad_ = mux_audio_sink;  // Released by RemoveAudio on failure.
 
   if (ret != GST_PAD_LINK_OK) {
     g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
                 "Failed to link audio encoder to muxer");
     return false;
   }
-
-  // Sync audio element states.
-  gst_element_sync_state_with_parent(audio_source_);
-  gst_element_sync_state_with_parent(audio_queue_);
-  gst_element_sync_state_with_parent(audio_valve_);
-  gst_element_sync_state_with_parent(audio_convert_);
-  gst_element_sync_state_with_parent(audio_resample_);
-  gst_element_sync_state_with_parent(audio_encoder_);
-
   return true;
+}
+
+void RecordHandler::RemoveBranch() {
+  if (tee_pad_) {
+    GstPad* peer = gst_pad_get_peer(tee_pad_);
+    if (peer) {
+      gst_pad_unlink(tee_pad_, peer);
+      gst_object_unref(peer);
+    }
+    gst_element_release_request_pad(tee_, tee_pad_);
+    gst_object_unref(tee_pad_);
+    tee_pad_ = nullptr;
+  }
+  // Downstream first, so no element pushes into one already stopped.
+  for (auto it = elements_.rbegin(); it != elements_.rend(); ++it) {
+    gst_element_set_state(*it, GST_STATE_NULL);
+  }
+  for (GstElement* element : elements_) {
+    gst_bin_remove(GST_BIN(pipeline_), element);
+  }
+  elements_.clear();
+  if (mux_audio_pad_) {
+    gst_object_unref(mux_audio_pad_);
+    mux_audio_pad_ = nullptr;
+  }
+  video_count_ = 0;
+  queue_ = encoder_ = muxer_ = filesink_ = nullptr;
+  audio_source_ = audio_encoder_ = nullptr;
+  if (tee_) {
+    gst_object_unref(tee_);
+    tee_ = nullptr;
+  }
+  if (pipeline_) {
+    gst_object_unref(pipeline_);
+    pipeline_ = nullptr;
+  }
+}
+
+void RecordHandler::RemoveAudio() {
+  for (size_t i = elements_.size(); i > video_count_; i--) {
+    gst_element_set_state(elements_[i - 1], GST_STATE_NULL);
+    gst_bin_remove(GST_BIN(pipeline_), elements_[i - 1]);
+  }
+  elements_.resize(video_count_);
+  // The muxer must not wait for audio that never comes.
+  if (mux_audio_pad_) {
+    gst_element_release_request_pad(muxer_, mux_audio_pad_);
+    gst_object_unref(mux_audio_pad_);
+    mux_audio_pad_ = nullptr;
+  }
+  audio_source_ = audio_encoder_ = nullptr;
 }
 
 bool RecordHandler::StartRecording(const std::string& output_path,
@@ -304,136 +304,118 @@ bool RecordHandler::StartRecording(const std::string& output_path,
                 "Recording is already in progress");
     return false;
   }
-
-  if (!is_setup_) {
+  if (!setup_pipeline_ || !setup_tee_) {
     g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
                 "Recording pipeline not set up");
     return false;
   }
 
+  pipeline_ = GST_ELEMENT(gst_object_ref(setup_pipeline_));
+  tee_ = GST_ELEMENT(gst_object_ref(setup_tee_));
   output_path_ = output_path;
 
-  // Reset the muxer and filesink states to accept new data.
-  gst_element_set_state(muxer_, GST_STATE_NULL);
-  gst_element_set_state(filesink_, GST_STATE_NULL);
-  g_object_set(filesink_, "location", output_path.c_str(), nullptr);
-  gst_element_sync_state_with_parent(muxer_);
-  gst_element_sync_state_with_parent(filesink_);
+  if (!BuildVideoBranch(output_path, error)) {
+    RemoveBranch();
+    return false;
+  }
 
-  // Open the video valve to let data flow.
-  g_object_set(valve_, "drop", FALSE, nullptr);
+  // Start the video branch, sinks first, before any frame can reach it.
+  video_count_ = elements_.size();
+  for (size_t i = video_count_; i > 0; i--) {
+    if (!gst_element_sync_state_with_parent(elements_[i - 1])) {
+      g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                  "Failed to start recording pipeline elements");
+      RemoveBranch();
+      return false;
+    }
+  }
 
-  // Open the audio valve if audio is enabled.
-  if (has_audio_ && audio_valve_) {
-    g_object_set(audio_valve_, "drop", FALSE, nullptr);
+  has_audio_ = false;
+  if (enable_audio_) {
+    GError* audio_error = nullptr;
+    bool ok = BuildAudioBranch(&audio_error);
+    for (size_t i = elements_.size(); ok && i > video_count_; i--) {
+      if (!gst_element_sync_state_with_parent(elements_[i - 1])) {
+        g_set_error(&audio_error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                    "Failed to start the audio elements");
+        ok = false;
+      }
+    }
+    if (ok) {
+      has_audio_ = true;
+    } else {
+      // Audio setup failed, log warning but continue without audio.
+      g_warning("Audio setup failed: %s. Recording without audio.",
+                audio_error ? audio_error->message : "unknown error");
+      if (audio_error) g_error_free(audio_error);
+      RemoveAudio();
+    }
+  }
+
+  // Attach to the tee last: frames flow from here on.
+  #if GST_CHECK_VERSION(1, 20, 0)
+    tee_pad_ = gst_element_request_pad_simple(tee_, "src_%u");
+  #else
+    tee_pad_ = gst_element_get_request_pad(tee_, "src_%u");
+  #endif
+  GstPad* queue_pad = gst_element_get_static_pad(queue_, "sink");
+  GstPadLinkReturn link_ret =
+      tee_pad_ ? gst_pad_link(tee_pad_, queue_pad) : GST_PAD_LINK_REFUSED;
+  gst_object_unref(queue_pad);
+  if (link_ret != GST_PAD_LINK_OK) {
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                "Failed to link tee to recording branch");
+    RemoveBranch();
+    return false;
   }
 
   is_recording_ = true;
+  stopping_ = false;
   return true;
 }
 
-struct StopRecordingData {
-  RecordHandler* handler;
-  FlMethodCall* method_call;
-  std::string output_path;
-  std::string container;
-  std::string video_codec;
-  std::string audio_codec;
-};
+GstPadProbeReturn RecordHandler::OnTeePadIdle(GstPad* pad,
+                                              GstPadProbeInfo* /*info*/,
+                                              gpointer user_data) {
+  RecordHandler* self = static_cast<RecordHandler*>(user_data);
+  // The tee is not pushing on this pad now: detach the branch, then end it.
+  // EOS goes into the branch only and never reaches the tee, so the camera
+  // source keeps streaming to the preview.
+  GstPad* queue_sink = gst_element_get_static_pad(self->queue_, "sink");
+  gst_pad_unlink(pad, queue_sink);
+  gst_pad_send_event(queue_sink, gst_event_new_eos());
+  gst_object_unref(queue_sink);
+  return GST_PAD_PROBE_REMOVE;
+}
 
-GstPadProbeReturn RecordHandler::OnEosEvent(GstPad* pad,
+GstPadProbeReturn RecordHandler::OnEosEvent(GstPad* /*pad*/,
                                             GstPadProbeInfo* info,
                                             gpointer user_data) {
   if (GST_EVENT_TYPE(GST_PAD_PROBE_INFO_EVENT(info)) != GST_EVENT_EOS) {
     return GST_PAD_PROBE_PASS;
   }
-
-  StopRecordingData* data = static_cast<StopRecordingData*>(user_data);
-
-  // Respond on the main thread.
-  g_idle_add(
-      [](gpointer user_data) -> gboolean {
-        StopRecordingData* data = static_cast<StopRecordingData*>(user_data);
-
-        g_autoptr(FlValue) result = fl_value_new_map();
-        fl_value_set_string_take(result, "path",
-                                 fl_value_new_string(data->output_path.c_str()));
-        fl_value_set_string_take(result, "container",
-                                 fl_value_new_string(data->container.c_str()));
-        fl_value_set_string_take(result, "videoCodec",
-                                 fl_value_new_string(data->video_codec.c_str()));
-        fl_value_set_string_take(result, "audioCodec",
-                                 fl_value_new_string(data->audio_codec.c_str()));
-        fl_method_call_respond_success(data->method_call, result, nullptr);
-        g_object_unref(data->method_call);
-
-        data->handler->is_recording_ = false;
-        delete data;
-        return G_SOURCE_REMOVE;
-      },
-      data);
-
+  // Streaming thread: finish on the main thread.
+  RecordHandler* self = static_cast<RecordHandler*>(user_data);
+  GSource* source = g_idle_source_new();
+  g_source_set_callback(source, RecordHandler::OnStopped, self, nullptr);
+  g_source_attach(source, nullptr);
+  // Keep a ref so the destructor can cancel it; drop the last stop's.
+  GSource* last = self->stop_source_.exchange(source);
+  if (last) g_source_unref(last);
   return GST_PAD_PROBE_REMOVE;
 }
 
-void RecordHandler::StopRecording(FlMethodCall* method_call) {
-  if (!is_recording_) {
-    g_autoptr(FlValue) details = fl_value_new_null();
-    fl_method_call_respond_error(method_call, "not_recording",
-                                 "No recording in progress", details, nullptr);
-    return;
-  }
+gboolean RecordHandler::OnStopped(gpointer user_data) {
+  RecordHandler* self = static_cast<RecordHandler*>(user_data);
+  StopData* data = self->pending_stop_;
+  self->pending_stop_ = nullptr;
 
-  // Set up an EOS probe on the filesink's sink pad BEFORE sending EOS so we
-  // don't miss the event.
-  GstPad* filesink_pad = gst_element_get_static_pad(filesink_, "sink");
+  // The file is complete: take the branch out of the running pipeline.
+  self->RemoveBranch();
+  self->is_recording_ = false;
+  self->stopping_ = false;
 
-  StopRecordingData* data = new StopRecordingData();
-  data->handler = this;
-  data->method_call = FL_METHOD_CALL(g_object_ref(method_call));
-  data->output_path = output_path_;
-  data->container = output_extension();
-  data->video_codec = encoder_name_;
-  data->audio_codec = has_audio_ ? audio_encoder_name_ : "";
-
-  if (filesink_pad) {
-    gst_pad_add_probe(filesink_pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
-                      RecordHandler::OnEosEvent, data, nullptr);
-    gst_object_unref(filesink_pad);
-  }
-
-  // M-5 FIX: Send EOS to the valve's sink pad (not the encoder's sink pad).
-  // The GStreamer valve element passes events (including EOS) downstream even
-  // when drop=TRUE. Sending EOS here propagates correctly through the full
-  // chain: valve → videoconvert → encoder → muxer → filesink, giving each
-  // element a chance to flush its internal state before the file is closed.
-  //
-  // Close the valve AFTER sending EOS so that EOS is ordered after any frames
-  // still in-flight between the tee and the valve's input.
-  GstPad* valve_sink = gst_element_get_static_pad(valve_, "sink");
-  if (valve_sink) {
-    gst_pad_send_event(valve_sink, gst_event_new_eos());
-    gst_object_unref(valve_sink);
-  }
-  // Now close the valve to block any subsequent tee data from entering the
-  // recording branch (the EOS already committed the end of the stream).
-  g_object_set(valve_, "drop", TRUE, nullptr);
-
-  // Audio branch: close the audio valve and send EOS to the audio encoder.
-  if (has_audio_ && audio_encoder_) {
-    if (audio_valve_) {
-      g_object_set(audio_valve_, "drop", TRUE, nullptr);
-    }
-    GstPad* audio_enc_sink =
-        gst_element_get_static_pad(audio_encoder_, "sink");
-    if (audio_enc_sink) {
-      gst_pad_send_event(audio_enc_sink, gst_event_new_eos());
-      gst_object_unref(audio_enc_sink);
-    }
-  }
-
-  // If we couldn't set up the probe, respond immediately.
-  if (!filesink_pad) {
+  if (data) {
     g_autoptr(FlValue) result = fl_value_new_map();
     fl_value_set_string_take(result, "path",
                              fl_value_new_string(data->output_path.c_str()));
@@ -443,9 +425,46 @@ void RecordHandler::StopRecording(FlMethodCall* method_call) {
                              fl_value_new_string(data->video_codec.c_str()));
     fl_value_set_string_take(result, "audioCodec",
                              fl_value_new_string(data->audio_codec.c_str()));
-    fl_method_call_respond_success(method_call, result, nullptr);
+    fl_method_call_respond_success(data->method_call, result, nullptr);
     g_object_unref(data->method_call);
     delete data;
-    is_recording_ = false;
   }
+  return G_SOURCE_REMOVE;
+}
+
+void RecordHandler::StopRecording(FlMethodCall* method_call) {
+  if (!is_recording_ || stopping_) {
+    g_autoptr(FlValue) details = fl_value_new_null();
+    fl_method_call_respond_error(method_call, "not_recording",
+                                 stopping_ ? "Recording is already stopping"
+                                           : "No recording in progress",
+                                 details, nullptr);
+    return;
+  }
+  stopping_ = true;
+
+  StopData* data = new StopData();
+  data->method_call = FL_METHOD_CALL(g_object_ref(method_call));
+  data->output_path = output_path_;
+  data->container = output_extension();
+  data->video_codec = encoder_name_;
+  data->audio_codec = has_audio_ ? audio_encoder_name_ : "";
+  pending_stop_ = data;
+
+  // Watch for EOS at the end of the branch BEFORE ending it, so it is not
+  // missed: the file is finalized once EOS reaches the filesink.
+  GstPad* filesink_pad = gst_element_get_static_pad(filesink_, "sink");
+  gst_pad_add_probe(filesink_pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
+                    RecordHandler::OnEosEvent, this, nullptr);
+  gst_object_unref(filesink_pad);
+
+  // Audio: the live source sends EOS down its own branch to the muxer.
+  if (has_audio_ && audio_source_) {
+    gst_element_send_event(audio_source_, gst_event_new_eos());
+  }
+
+  // Video: detach from the tee when its pad is idle (at once if it is idle
+  // now, else as soon as the frame being pushed is through), then EOS.
+  gst_pad_add_probe(tee_pad_, GST_PAD_PROBE_TYPE_IDLE,
+                    RecordHandler::OnTeePadIdle, this, nullptr);
 }

@@ -37,7 +37,9 @@ const String _ciCamera = String.fromEnvironment('MIRROR_TEST_CAMERA');
 /// checks the frames of each file (ci/check_mirrored_video.py):
 ///
 /// * `default-mirrored`, `setting-unmirrored`: the whole file;
-/// * `toggle-off`: mirrored at the start, unmirrored at the end.
+/// * `toggle-off`: mirrored at the start, unmirrored at the end;
+/// * `toggle-on`: recorded next on the same camera, unmirrored at the
+///   start, mirrored at the end.
 const String _videoDir = String.fromEnvironment('MIRROR_TEST_VIDEO_DIR');
 
 /// The rate the virtual cameras run at.
@@ -322,7 +324,13 @@ void main() {
     expect(await photoLook(cameraId), _Look.unmirrored);
     final rateOff = await steadyRate(cameraId);
 
-    await plugin.setMirror(cameraId, true);
+    // On again, in a second recording on the same camera: recording twice
+    // works, and the stream keeps running after each recording.
+    await record(
+      cameraId,
+      'toggle-on',
+      during: () => plugin.setMirror(cameraId, true),
+    );
     final on = await framesAfterSwitch(cameraId, _Look.mirrored, 10);
     expectAll(on, _Look.mirrored, 'after setMirror(true)');
     expect(await photoLook(cameraId), _Look.mirrored);
