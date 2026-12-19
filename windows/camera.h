@@ -24,6 +24,7 @@
 #include "camera_texture.h"
 #include "capture_format_chooser.h"
 #include "frame_rate_hold.h"
+#include "mirror_transform.h"
 #include "pixel_utils.h"
 #include "record_handler.h"
 
@@ -65,13 +66,21 @@ class Camera : public std::enable_shared_from_this<Camera> {
   // |stream_format| is the image stream's frame format for the camera's
   // lifetime (see pixel_utils::SelectStreamFormat), like the macOS capture
   // session's pixel format. |fixed_frame_rate| asks the camera to hold its
-  // frame rate in dim light (see HoldFrameRate).
+  // frame rate in dim light (see HoldFrameRate). |mirror| is
+  // CameraDesktopSettings.mirror: whether frames start out mirrored.
   void Initialize(
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result,
       pixel_utils::StreamFormat stream_format =
           pixel_utils::StreamFormat::kBgra,
       bool fixed_frame_rate = false,
-      const capture_format::Request* format_request = nullptr);
+      const capture_format::Request* format_request = nullptr,
+      bool mirror = true);
+
+  // Turns horizontal mirroring of the camera's frames on or off while it
+  // runs: the preview, image stream, photos and recordings all follow, and
+  // the media type, size and frame rate stay as they are. False when the
+  // camera has no mirror effect (see AddMirrorEffects).
+  bool SetMirror(bool mirrored);
 
   // The formats the camera listed when it was initialized (empty before),
   // so availableCaptureFormats need not open a camera that is in use.
@@ -112,6 +121,9 @@ class Camera : public std::enable_shared_from_this<Camera> {
   HRESULT CreateCaptureEngine();
   HRESULT FindBaseMediaTypes();
   HRESULT StartPreviewInternal();
+  // Adds a MirrorTransform capture source effect to every video stream the
+  // preview and record sinks read, so all of them get mirrored frames.
+  HRESULT AddMirrorEffects(IMFCaptureSource* source);
 
   void CompleteInit(bool success, const std::string& error,
                     int width = 0, int height = 0,
@@ -181,6 +193,13 @@ class Camera : public std::enable_shared_from_this<Camera> {
   std::string init_error_code_;
   std::string init_error_message_;
 
+  // ── Mirroring (CameraDesktopSettings.mirror, setMirror) ─────────────────
+  std::atomic<bool> mirrored_{true};
+  std::mutex mirror_mutex_;
+  std::vector<Microsoft::WRL::ComPtr<MirrorTransform>> mirror_effects_;
+  // Set once StartPreviewInternal has tried to add the effects.
+  bool mirror_effects_tried_ = false;
+
   // ── Recording ──────────────────────────────────────────────────────────
   std::unique_ptr<RecordHandler> record_handler_;
   std::wstring                   current_record_path_;
@@ -192,7 +211,7 @@ class Camera : public std::enable_shared_from_this<Camera> {
   std::atomic<bool> preview_paused_{false};
   std::atomic<bool> image_streaming_{false};
 
-  // ── Latest frame for photo capture (natural BGRA) ─────────────────────
+  // ── Latest frame for photo capture (BGRA, mirrored like the preview) ──
   std::vector<uint8_t> latest_frame_;
   std::mutex           latest_frame_mutex_;
 

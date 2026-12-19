@@ -128,22 +128,6 @@ static void SwapRBChannelsSwapsOnlyBytes0And2() {
   CHECK_BYTES(px, (Bytes{3, 2, 1, 4, 7, 6, 5, 8}));
 }
 
-static void FlipHorizontalMirrorsEachRow() {
-  for (int w = 1; w <= 4; ++w) {
-    const int h = 2;
-    Bytes img = Image(w, h);
-    pixel_utils::FlipHorizontal(img.data(), w, h);
-    Bytes expected;
-    for (int r = 0; r < h; ++r) {
-      for (int c = w - 1; c >= 0; --c) {
-        const Bytes p = Px(r, c);
-        expected.insert(expected.end(), p.begin(), p.end());
-      }
-    }
-    CHECK_BYTES(img, expected);
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Per-frame output ordering (the issue #9 fix)
 // ---------------------------------------------------------------------------
@@ -184,7 +168,6 @@ int main() {
   ContiguousNegativeStrideIsBottomUp();
   ContiguousRejectsShortBufferOrStride();
   SwapRBChannelsSwapsOnlyBytes0And2();
-  FlipHorizontalMirrorsEachRow();
   StreamGetsBgraTextureGetsRgba();
   NotStreamingStillConvertsForTexture();
   nv12_checks::RunAll({pixel_utils::ConvertBgraToNv12, 2, 1, 0});

@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 import 'dart:math';
 
 import 'package:camera_platform_interface/camera_platform_interface.dart';
@@ -504,10 +503,9 @@ class CameraDesktopPlugin extends CameraPlatform {
 
   /// Builds the camera preview widget for the given [cameraId].
   ///
-  /// On macOS and Linux the native backend mirrors the texture, so the
-  /// [Texture] widget is returned as-is. On Windows, IMFCaptureEngine does
-  /// not mirror natively, so the texture is wrapped in a horizontal
-  /// [Transform] flip.
+  /// Every platform mirrors the frames natively (see [setMirror] and
+  /// [CameraDesktopSettings.mirror]), so the [Texture] widget is returned
+  /// as-is.
   @override
   Widget buildPreview(int cameraId) {
     final textureId = _textureIds[cameraId];
@@ -518,13 +516,7 @@ class CameraDesktopPlugin extends CameraPlatform {
             'Was createCamera called?',
       );
     }
-    final texture = Texture(textureId: textureId);
-    if (!Platform.isWindows) return texture;
-    return Transform(
-      alignment: Alignment.center,
-      transform: Matrix4.diagonal3Values(-1, 1, 1),
-      child: texture,
-    );
+    return Texture(textureId: textureId);
   }
 
   @override
@@ -551,10 +543,12 @@ class CameraDesktopPlugin extends CameraPlatform {
   ///
   /// On macOS, this sets `isVideoMirrored` on the AVCaptureConnection.
   /// On Linux, this toggles the `videoflip` GStreamer element's method.
-  /// On Windows, this returns a platform `unsupported` error.
+  /// On Windows, this toggles the plugin's capture source effect, which
+  /// mirrors frames before the preview, image stream, photo and record
+  /// paths.
   ///
-  /// Can be called while the camera is running, no restart needed. On macOS
-  /// the camera keeps its capture format and frame rate. To capture
+  /// Can be called while the camera is running, no restart needed. The
+  /// camera keeps its capture format, size and frame rate. To capture
   /// unmirrored frames from the start, use [CameraDesktopSettings.mirror]
   /// instead.
   /// Silently ignored via [MissingPluginException] if the native side

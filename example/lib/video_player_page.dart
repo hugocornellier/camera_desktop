@@ -1,5 +1,3 @@
-import 'dart:io';
-
 // material.dart is deprecated from Flutter 3.50 (package:material_ui replaces it).
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
@@ -72,16 +70,8 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
         child: Column(
           children: [
             Expanded(
-              child: Platform.isWindows
-                  ? Transform(
-                      alignment: Alignment.center,
-                      transform: Matrix4.diagonal3Values(-1, 1, 1),
-                      child: Video(
-                        controller: _videoController,
-                        fit: BoxFit.contain,
-                      ),
-                    )
-                  : Video(controller: _videoController, fit: BoxFit.contain),
+              // Recordings are mirrored natively on every platform.
+              child: Video(controller: _videoController, fit: BoxFit.contain),
             ),
             _buildControls(),
           ],

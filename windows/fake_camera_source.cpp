@@ -7,6 +7,8 @@
 
 #include <mfapi.h>
 #include <mferror.h>
+#include <objidl.h>
+#include <wincodec.h>
 #include <wrl/client.h>
 #include <wrl/implements.h>
 
@@ -47,14 +49,16 @@ constexpr UINT32 kRates[] = {30, 15, 60};
 // format end to end test (CameraDesktopSettings.captureFormat): two
 // encodings of one size, where only the second reaches 30 fps. Presets never
 // select them, since bigger sizes come first.
+enum class Encoding { kYuy2, kNv12, kMjpg };
 struct ExtraType {
-  bool nv12;
+  Encoding encoding;
   UINT32 width;
   UINT32 height;
   UINT32 fps;
 };
-constexpr ExtraType kExtraTypes[] = {
-    {false, 160, 120, 15}, {true, 160, 120, 15}, {true, 160, 120, 30}};
+constexpr ExtraType kExtraTypes[] = {{Encoding::kYuy2, 160, 120, 15},
+                                     {Encoding::kNv12, 160, 120, 15},
+                                     {Encoding::kNv12, 160, 120, 30}};
 
 // Then, only when CAMERA_DESKTOP_FAKE_CAMERA_LARGE_SIZES=1, NV12 sizes up to
 // 12 MP, unsorted, for the resolution preset end to end test
@@ -62,14 +66,37 @@ constexpr ExtraType kExtraTypes[] = {
 // size of its own. 5000x4000 runs below 15 fps, so max skips it for
 // 4000x3000. Off by default, so the other tests see the formats above only.
 constexpr ExtraType kLargeTypes[] = {
-    {true, 1920, 1080, 30}, {true, 5000, 4000, 5}, {true, 3840, 2160, 15},
-    {true, 1280, 720, 30},  {true, 4000, 3000, 15}};
+    {Encoding::kNv12, 1920, 1080, 30}, {Encoding::kNv12, 5000, 4000, 5},
+    {Encoding::kNv12, 3840, 2160, 15}, {Encoding::kNv12, 1280, 720, 30},
+    {Encoding::kNv12, 4000, 3000, 15}};
+
+// Then, only when CAMERA_DESKTOP_FAKE_CAMERA_MJPG=1, the 640x480 sizes again
+// in MJPG, as most USB webcams offer their larger sizes, for the mirror end
+// to end test (example/integration_test/mirror_pattern_test.dart): the
+// capture engine must decode them before the mirror effect.
+constexpr ExtraType kMjpgTypes[] = {{Encoding::kMjpg, 640, 480, 30},
+                                    {Encoding::kMjpg, 640, 480, 15}};
+
+bool EnvIsOne(const wchar_t* name) {
+  wchar_t value[8] = {};
+  const DWORD n = GetEnvironmentVariableW(name, value, 8);
+  return n == 1 && value[0] == L'1';
+}
 
 bool LargeSizesEnabled() {
-  wchar_t value[8] = {};
+  return EnvIsOne(L"CAMERA_DESKTOP_FAKE_CAMERA_LARGE_SIZES");
+}
+
+bool MjpgEnabled() { return EnvIsOne(L"CAMERA_DESKTOP_FAKE_CAMERA_MJPG"); }
+
+// CAMERA_DESKTOP_FAKE_CAMERA_PATTERN=split: the left half of each frame is
+// red and the right half blue, as the camera sees it, so a test can tell a
+// mirrored frame from an unmirrored one. Otherwise frames are solid red.
+bool SplitPatternEnabled() {
+  wchar_t value[16] = {};
   const DWORD n = GetEnvironmentVariableW(
-      L"CAMERA_DESKTOP_FAKE_CAMERA_LARGE_SIZES", value, 8);
-  return n == 1 && value[0] == L'1';
+      L"CAMERA_DESKTOP_FAKE_CAMERA_PATTERN", value, 16);
+  return n == 5 && std::wstring(value, n) == L"split";
 }
 
 // Pure red (R=255, G=0, B=0) in BT.601 limited-range YCbCr, the way a typical
@@ -77,6 +104,10 @@ bool LargeSizesEnabled() {
 constexpr BYTE kRedY = 81;
 constexpr BYTE kRedU = 90;
 constexpr BYTE kRedV = 240;
+// Pure blue (R=0, G=0, B=255), likewise.
+constexpr BYTE kBlueY = 41;
+constexpr BYTE kBlueU = 240;
+constexpr BYTE kBlueV = 110;
 
 #define RETURN_IF_FAILED(expr)                                       \
   {                                                                  \
@@ -88,27 +119,106 @@ constexpr BYTE kRedV = 240;
     }                                                                \
   }
 
-// Bytes of one frame: YUY2 packs 2 bytes a pixel, NV12 is a full-size Y
-// plane then a half-height plane of interleaved U and V.
+// Bytes of one uncompressed frame: YUY2 packs 2 bytes a pixel, NV12 is a
+// full-size Y plane then a half-height plane of interleaved U and V.
 UINT32 FrameBytes(bool nv12, UINT32 width, UINT32 height) {
   return nv12 ? width * height * 3 / 2 : width * height * 2;
 }
 
-HRESULT MakeType(bool nv12, UINT32 width, UINT32 height, UINT32 fps,
+const char* EncodingName(Encoding encoding) {
+  switch (encoding) {
+    case Encoding::kNv12:
+      return "NV12";
+    case Encoding::kMjpg:
+      return "MJPG";
+    case Encoding::kYuy2:
+      break;
+  }
+  return "YUY2";
+}
+
+// Whether the pixel at column |x| of a |width| wide frame is blue (the right
+// half of the split pattern) rather than red.
+bool IsBlue(bool split, UINT32 x, UINT32 width) {
+  return split && x >= width / 2;
+}
+
+// One JPEG picture of the current pattern at |width| x |height|, encoded with
+// WIC, which every MJPG frame then carries.
+HRESULT EncodeJpeg(bool split, UINT32 width, UINT32 height,
+                   std::vector<BYTE>* out) {
+  std::vector<BYTE> bgr(static_cast<size_t>(width) * height * 3);
+  for (UINT32 y = 0; y < height; ++y) {
+    for (UINT32 x = 0; x < width; ++x) {
+      BYTE* p = &bgr[(static_cast<size_t>(y) * width + x) * 3];
+      const bool blue = IsBlue(split, x, width);
+      p[0] = blue ? 255 : 0;  // B
+      p[1] = 0;               // G
+      p[2] = blue ? 0 : 255;  // R
+    }
+  }
+  // Start runs on a Media Foundation thread; make sure it has COM.
+  const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  struct ComScope {
+    bool owned;
+    ~ComScope() {
+      if (owned) CoUninitialize();
+    }
+  } com_scope{SUCCEEDED(com)};
+  ComPtr<IWICImagingFactory> wic;
+  RETURN_IF_FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                                    CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)));
+  ComPtr<IStream> memory;
+  RETURN_IF_FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &memory));
+  ComPtr<IWICBitmapEncoder> encoder;
+  RETURN_IF_FAILED(wic->CreateEncoder(GUID_ContainerFormatJpeg, nullptr,
+                                      &encoder));
+  RETURN_IF_FAILED(encoder->Initialize(memory.Get(), WICBitmapEncoderNoCache));
+  ComPtr<IWICBitmapFrameEncode> frame;
+  RETURN_IF_FAILED(encoder->CreateNewFrame(&frame, nullptr));
+  RETURN_IF_FAILED(frame->Initialize(nullptr));
+  RETURN_IF_FAILED(frame->SetSize(width, height));
+  WICPixelFormatGUID format = GUID_WICPixelFormat24bppBGR;
+  RETURN_IF_FAILED(frame->SetPixelFormat(&format));
+  if (format != GUID_WICPixelFormat24bppBGR) return E_UNEXPECTED;
+  RETURN_IF_FAILED(frame->WritePixels(height, width * 3,
+                                      static_cast<UINT>(bgr.size()),
+                                      bgr.data()));
+  RETURN_IF_FAILED(frame->Commit());
+  RETURN_IF_FAILED(encoder->Commit());
+  STATSTG stat = {};
+  RETURN_IF_FAILED(memory->Stat(&stat, STATFLAG_NONAME));
+  out->resize(static_cast<size_t>(stat.cbSize.QuadPart));
+  LARGE_INTEGER zero = {};
+  RETURN_IF_FAILED(memory->Seek(zero, STREAM_SEEK_SET, nullptr));
+  ULONG read = 0;
+  RETURN_IF_FAILED(
+      memory->Read(out->data(), static_cast<ULONG>(out->size()), &read));
+  out->resize(read);
+  return out->empty() ? E_FAIL : S_OK;
+}
+
+HRESULT MakeType(Encoding encoding, UINT32 width, UINT32 height, UINT32 fps,
                  IMFMediaType** out) {
+  const bool nv12 = encoding == Encoding::kNv12;
+  const bool mjpg = encoding == Encoding::kMjpg;
   ComPtr<IMFMediaType> type;
   RETURN_IF_FAILED(MFCreateMediaType(&type));
   RETURN_IF_FAILED(type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video));
   RETURN_IF_FAILED(type->SetGUID(
-      MF_MT_SUBTYPE, nv12 ? MFVideoFormat_NV12 : MFVideoFormat_YUY2));
+      MF_MT_SUBTYPE, mjpg   ? MFVideoFormat_MJPG
+                     : nv12 ? MFVideoFormat_NV12
+                            : MFVideoFormat_YUY2));
   RETURN_IF_FAILED(
       type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive));
   RETURN_IF_FAILED(type->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE));
-  RETURN_IF_FAILED(type->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, TRUE));
-  RETURN_IF_FAILED(
-      type->SetUINT32(MF_MT_SAMPLE_SIZE, FrameBytes(nv12, width, height)));
-  RETURN_IF_FAILED(
-      type->SetUINT32(MF_MT_DEFAULT_STRIDE, nv12 ? width : width * 2));
+  if (!mjpg) {
+    RETURN_IF_FAILED(type->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, TRUE));
+    RETURN_IF_FAILED(
+        type->SetUINT32(MF_MT_SAMPLE_SIZE, FrameBytes(nv12, width, height)));
+    RETURN_IF_FAILED(
+        type->SetUINT32(MF_MT_DEFAULT_STRIDE, nv12 ? width : width * 2));
+  }
   RETURN_IF_FAILED(MFSetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, width,
                                       height));
   RETURN_IF_FAILED(MFSetAttributeRatio(type.Get(), MF_MT_FRAME_RATE, fps, 1));
@@ -195,7 +305,7 @@ class FakeCameraStream
   }
   STDMETHODIMP RequestSample(IUnknown* token) override {
     UINT32 width = 0, height = 0;
-    bool nv12 = false;
+    Encoding encoding = Encoding::kYuy2;
     LONGLONG duration = 0;
     std::chrono::steady_clock::duration wait{};
     {
@@ -204,7 +314,7 @@ class FakeCameraStream
       if (state_ != MF_STREAM_STATE_RUNNING) return MF_E_INVALIDREQUEST;
       width = width_;
       height = height_;
-      nv12 = nv12_;
+      encoding = encoding_;
       // Pace delivery like a live camera at the selected rate. Frames are
       // due on a fixed schedule from the start, so an occasional late
       // request does not lower the average rate.
@@ -216,24 +326,45 @@ class FakeCameraStream
     }
     if (wait.count() > 0) std::this_thread::sleep_for(wait);
 
-    const DWORD size = FrameBytes(nv12, width, height);
+    const bool split = split_;
+    const DWORD size = encoding == Encoding::kMjpg
+                           ? static_cast<DWORD>(jpeg_.size())
+                           : FrameBytes(encoding == Encoding::kNv12, width,
+                                        height);
+    if (size == 0) return MF_E_INVALIDREQUEST;
     ComPtr<IMFMediaBuffer> buffer;
     RETURN_IF_FAILED(MFCreateMemoryBuffer(size, &buffer));
     BYTE* data = nullptr;
     RETURN_IF_FAILED(buffer->Lock(&data, nullptr, nullptr));
-    if (nv12) {
-      const DWORD luma = width * height;
-      std::memset(data, kRedY, luma);
-      for (DWORD i = luma; i + 1 < size; i += 2) {  // U V
-        data[i + 0] = kRedU;
-        data[i + 1] = kRedV;
+    if (encoding == Encoding::kMjpg) {
+      std::memcpy(data, jpeg_.data(), size);
+    } else if (encoding == Encoding::kNv12) {
+      for (UINT32 y = 0; y < height; ++y) {
+        BYTE* row = data + static_cast<size_t>(y) * width;
+        for (UINT32 x = 0; x < width; ++x) {
+          row[x] = IsBlue(split, x, width) ? kBlueY : kRedY;
+        }
+      }
+      BYTE* chroma = data + static_cast<size_t>(width) * height;
+      for (UINT32 y = 0; y < height / 2; ++y) {
+        BYTE* row = chroma + static_cast<size_t>(y) * width;
+        for (UINT32 x = 0; x + 1 < width; x += 2) {  // U V
+          const bool blue = IsBlue(split, x, width);
+          row[x + 0] = blue ? kBlueU : kRedU;
+          row[x + 1] = blue ? kBlueV : kRedV;
+        }
       }
     } else {
-      for (DWORD i = 0; i + 3 < size; i += 4) {  // Y0 U Y1 V
-        data[i + 0] = kRedY;
-        data[i + 1] = kRedU;
-        data[i + 2] = kRedY;
-        data[i + 3] = kRedV;
+      for (UINT32 y = 0; y < height; ++y) {
+        BYTE* row = data + static_cast<size_t>(y) * width * 2;
+        for (UINT32 x = 0; x + 1 < width; x += 2) {  // Y0 U Y1 V
+          const bool blue = IsBlue(split, x, width);
+          BYTE* p = row + x * 2;
+          p[0] = blue ? kBlueY : kRedY;
+          p[1] = blue ? kBlueU : kRedU;
+          p[2] = blue ? kBlueY : kRedY;
+          p[3] = blue ? kBlueV : kRedV;
+        }
       }
     }
     buffer->Unlock();
@@ -252,7 +383,8 @@ class FakeCameraStream
     if (shutdown_) return MF_E_SHUTDOWN;
     if (++frames_ == 1) {
       DebugLog("FakeCamera: first sample delivered (" + std::to_string(width) +
-               "x" + std::to_string(height) + (nv12 ? " NV12)" : " YUY2)"));
+               "x" + std::to_string(height) + " " + EncodingName(encoding) +
+               (split ? ", split pattern)" : ")"));
     }
     return queue_->QueueEventParamUnk(MEMediaSample, GUID_NULL, S_OK,
                                       sample.Get());
@@ -281,7 +413,14 @@ class FakeCameraStream
                                         &height_));
     GUID subtype = GUID_NULL;
     RETURN_IF_FAILED(type->GetGUID(MF_MT_SUBTYPE, &subtype));
-    nv12_ = subtype == MFVideoFormat_NV12;
+    encoding_ = subtype == MFVideoFormat_NV12   ? Encoding::kNv12
+                : subtype == MFVideoFormat_MJPG ? Encoding::kMjpg
+                                                : Encoding::kYuy2;
+    split_ = SplitPatternEnabled();
+    jpeg_.clear();
+    if (encoding_ == Encoding::kMjpg) {
+      RETURN_IF_FAILED(EncodeJpeg(split_, width_, height_, &jpeg_));
+    }
     UINT32 num = 0, den = 0;
     RETURN_IF_FAILED(MFGetAttributeRatio(type, MF_MT_FRAME_RATE, &num, &den));
     if (num == 0 || den == 0) return MF_E_INVALIDMEDIATYPE;
@@ -292,7 +431,8 @@ class FakeCameraStream
     state_ = MF_STREAM_STATE_RUNNING;
     next_frame_ = std::chrono::steady_clock::now();
     DebugLog("FakeCamera: stream started " + std::to_string(width_) + "x" +
-             std::to_string(height_) + (nv12_ ? " NV12" : " YUY2") + " at " +
+             std::to_string(height_) + " " + EncodingName(encoding_) +
+             " at " +
              std::to_string(num) + "/" +
              std::to_string(den) + " fps");
     return queue_->QueueEventParamVar(MEStreamStarted, GUID_NULL, S_OK,
@@ -325,7 +465,9 @@ class FakeCameraStream
   MF_STREAM_STATE state_ = MF_STREAM_STATE_STOPPED;
   UINT32 width_ = 0;
   UINT32 height_ = 0;
-  bool nv12_ = false;
+  Encoding encoding_ = Encoding::kYuy2;
+  bool split_ = false;
+  std::vector<BYTE> jpeg_;  // The MJPG frame, encoded once in Start.
   std::chrono::steady_clock::time_point next_frame_{};
   std::chrono::steady_clock::duration frame_interval_{};
   LONGLONG frame_duration_100ns_ = 0;
@@ -375,17 +517,22 @@ class FakeCameraSource
 
     std::vector<ExtraType> listed;
     for (const auto& size : kSizes) {
-      for (UINT32 rate : kRates) listed.push_back({false, size[0], size[1], rate});
+      for (UINT32 rate : kRates) {
+        listed.push_back({Encoding::kYuy2, size[0], size[1], rate});
+      }
     }
     for (const ExtraType& extra : kExtraTypes) listed.push_back(extra);
     if (LargeSizesEnabled()) {
       for (const ExtraType& large : kLargeTypes) listed.push_back(large);
     }
+    if (MjpgEnabled()) {
+      for (const ExtraType& mjpg : kMjpgTypes) listed.push_back(mjpg);
+    }
     std::vector<IMFMediaType*> types(listed.size(), nullptr);
     HRESULT hr = S_OK;
     for (size_t i = 0; i < listed.size() && SUCCEEDED(hr); ++i) {
       const ExtraType& t = listed[i];
-      hr = MakeType(t.nv12, t.width, t.height, t.fps, &types[i]);
+      hr = MakeType(t.encoding, t.width, t.height, t.fps, &types[i]);
     }
     ComPtr<IMFStreamDescriptor> descriptor;
     if (SUCCEEDED(hr)) {

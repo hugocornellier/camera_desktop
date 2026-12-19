@@ -151,6 +151,15 @@ void Camera::Initialize(FlMethodCall* method_call) {
           fl_value_get_bool(v);
     }
 
+    // CameraDesktopSettings.mirror (Dart sends it only when false).
+    mirrored_.store(true);
+    if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+      FlValue* v = fl_value_lookup_string(args, "mirror");
+      if (v != nullptr && fl_value_get_type(v) == FL_VALUE_TYPE_BOOL) {
+        mirrored_.store(fl_value_get_bool(v));
+      }
+    }
+
     // CameraDesktopSettings.captureFormat: exactly this format, or fail.
     has_capture_request_ = false;
     capture_request_ = capture_format::Request();
@@ -369,6 +378,9 @@ bool Camera::BuildPipeline(GError** error) {
   videoflip_ = gst_bin_get_by_name(GST_BIN(pipeline_), "flip");
   if (videoflip_) {
     gst_object_unref(videoflip_);  // Pipeline holds the ref.
+    // Set before the pipeline leaves NULL, so the first frame already has
+    // the requested orientation (CameraDesktopSettings.mirror).
+    g_object_set(videoflip_, "method", mirrored_.load() ? 4 : 0, nullptr);
   } else {
     g_info("[camera_desktop] Camera %d: videoflip element not found in pipeline"
            " (mirror toggling will be unavailable)", camera_id_);
@@ -1023,6 +1035,7 @@ void Camera::SetMirror(bool mirrored) {
   }
   g_info("[camera_desktop] Camera %d: SetMirror(%s)", camera_id_,
          mirrored ? "true" : "false");
+  mirrored_.store(mirrored);
   // GstVideoFlipMethod: 0 = none (identity), 4 = horizontal-flip
   g_object_set(videoflip_, "method", mirrored ? 4 : 0, nullptr);
 }
