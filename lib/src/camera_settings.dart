@@ -22,6 +22,7 @@ class CameraDesktopSettings {
     this.yuv420Range = CameraDesktopYuvRange.video,
     this.fixedFrameRate = false,
     this.captureFormat,
+    this.mirror = true,
   });
 
   /// The luma range of `ImageFormatGroup.yuv420` image stream frames (how
@@ -62,18 +63,29 @@ class CameraDesktopSettings {
   /// are delivered as, and the two are independent.
   final CameraDesktopCaptureFormatRequest? captureFormat;
 
+  /// Whether frames are mirrored horizontally (like a mirror), in the
+  /// preview, the image stream, pictures and recordings. True by default.
+  ///
+  /// Applied before the camera starts, so frames are unmirrored from the
+  /// first one when false. [CameraDesktopPlugin.setMirror] changes it while
+  /// the camera runs.
+  final bool mirror;
+
   @override
   bool operator ==(Object other) =>
       other is CameraDesktopSettings &&
       other.yuv420Range == yuv420Range &&
       other.fixedFrameRate == fixedFrameRate &&
-      other.captureFormat == captureFormat;
+      other.captureFormat == captureFormat &&
+      other.mirror == mirror;
 
   @override
-  int get hashCode => Object.hash(yuv420Range, fixedFrameRate, captureFormat);
+  int get hashCode =>
+      Object.hash(yuv420Range, fixedFrameRate, captureFormat, mirror);
 
   @override
   String toString() =>
       'CameraDesktopSettings(yuv420Range: ${yuv420Range.name}, '
-      'fixedFrameRate: $fixedFrameRate, captureFormat: $captureFormat)';
+      'fixedFrameRate: $fixedFrameRate, captureFormat: $captureFormat, '
+      'mirror: $mirror)';
 }

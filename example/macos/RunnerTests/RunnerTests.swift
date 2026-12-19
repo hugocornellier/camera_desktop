@@ -1137,3 +1137,90 @@ class PresetFormatTests: XCTestCase {
     XCTAssertEqual(choose(mac, 5), 0)
   }
 }
+
+/// Mirroring a running camera (`setMirror`) and `CameraDesktopSettings.mirror`,
+/// on a real session. Uses the built-in camera only; skipped where there is
+/// none (CI) or the test host hasn't been granted camera access.
+/// `example/integration_test/mirror_test.dart` checks the same through the
+/// plugin on every camera.
+class MirrorTests: XCTestCase {
+
+  func builtInCamera() throws -> AVCaptureDevice {
+    guard let device = AVCaptureDevice.DiscoverySession(
+      deviceTypes: [.builtInWideAngleCamera], mediaType: .video, position: .unspecified
+    ).devices.first else {
+      throw XCTSkip("No built-in camera")
+    }
+    guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
+      throw XCTSkip("Camera access not granted to the test host")
+    }
+    return device
+  }
+
+  /// Starts [device] at 15 fps, held, and returns the session and its
+  /// initialize reply (sent at the first frame).
+  func start(_ device: AVCaptureDevice, mirror: Bool = true) throws
+    -> (CameraSession, [String: Any]) {
+    let channel = FlutterMethodChannel(
+      name: "plugins.flutter.io/camera_desktop",
+      binaryMessenger: MethodChannelFallbackNV12Tests.RecordingMessenger())
+    var config = CameraSession.CameraConfig(
+      deviceId: device.uniqueID, resolutionPreset: 2, enableAudio: false,
+      targetFps: 30, targetBitrate: 0, audioBitrate: 0)
+    config.requestedFps = 15
+    let session = CameraSession(
+      cameraId: 1, config: config,
+      textureRegistry: MethodChannelFallbackNV12Tests.NullTextureRegistry(),
+      methodChannel: channel)
+    let started = expectation(description: "initialized")
+    var reply: Any?
+    session.initialize(fixedFrameRate: true, mirror: mirror) {
+      reply = $0
+      started.fulfill()
+    }
+    wait(for: [started], timeout: 20)
+    addTeardownBlock { withExtendedLifetime(channel) { session.dispose() } }
+    return (session, try XCTUnwrap(reply as? [String: Any], "\(String(describing: reply))"))
+  }
+
+  func testSetMirrorKeepsTheFormatAndFrameRate() throws {
+    let device = try builtInCamera()
+    let (session, reply) = try start(device)
+    XCTAssertTrue(session.isMirrored, "mirrored by default")
+    let format = device.activeFormat
+    let minDuration = device.activeVideoMinFrameDuration
+    let maxDuration = device.activeVideoMaxFrameDuration
+    XCTAssertEqual(minDuration, CMTime(value: 1, timescale: 15))
+
+    for mirrored in [false, true] {
+      let applied = expectation(description: "setMirror(\(mirrored))")
+      session.setMirror(mirrored: mirrored) { applied.fulfill() }
+      wait(for: [applied], timeout: 5)
+      // Give a reconfiguration that is still under way time to land.
+      RunLoop.current.run(until: Date().addingTimeInterval(1))
+
+      XCTAssertEqual(session.isMirrored, mirrored)
+      XCTAssertEqual(device.activeFormat, format)
+      XCTAssertEqual(device.activeVideoMinFrameDuration, minDuration)
+      XCTAssertEqual(device.activeVideoMaxFrameDuration, maxDuration)
+      // What initialize reported (activeCaptureFormat, isFrameRateFixed)
+      // still matches what is running.
+      XCTAssertEqual(
+        CaptureFormatChooser.activeMap(device) as NSDictionary,
+        reply["captureFormat"] as? NSDictionary)
+      XCTAssertEqual(
+        CameraSession.holdsFrameRate(
+          isExternal: CameraSession.isExternal(device),
+          minFrameDuration: device.activeVideoMinFrameDuration,
+          maxFrameDuration: device.activeVideoMaxFrameDuration),
+        reply["frameRateFixed"] as? Bool)
+    }
+  }
+
+  func testTheMirrorSettingAppliesFromTheStart() throws {
+    let device = try builtInCamera()
+    let (session, _) = try start(device, mirror: false)
+    XCTAssertFalse(session.isMirrored)
+    XCTAssertEqual(device.activeVideoMinFrameDuration, CMTime(value: 1, timescale: 15))
+  }
+}

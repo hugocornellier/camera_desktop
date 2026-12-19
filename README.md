@@ -281,6 +281,15 @@ await plugin.setMirror(cameraId, false); // disable mirror
 await plugin.setMirror(cameraId, true);  // re-enable mirror
 ```
 
+The camera keeps its capture format and frame rate when mirroring changes.
+
+To capture unmirrored frames from the start (for image analysis, for example),
+set `mirror: false` before the camera is initialized instead:
+
+```dart
+plugin.setCameraSettings(camera, const CameraDesktopSettings(mirror: false));
+```
+
 On **Windows**, the native backend does not mirror, so `buildPreview()` wraps the
 preview in a horizontal `Transform` in Flutter:
 
