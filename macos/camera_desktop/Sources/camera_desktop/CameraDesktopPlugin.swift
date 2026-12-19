@@ -268,6 +268,7 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
         session.initialize(pixelFormat: pixelFormat,
                            fixedFrameRate: args?["fixedFrameRate"] as? Bool ?? false,
                            captureFormat: captureFormat,
+                           mirror: args?["mirror"] as? Bool ?? true,
                            result: result)
     }
 
@@ -330,8 +331,10 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
                                 details: nil))
             return
         }
-        session.setMirror(mirrored: mirrored)
-        result(nil)
+        // Reply once it is applied, so `await setMirror` means it has.
+        session.setMirror(mirrored: mirrored) {
+            DispatchQueue.main.async { result(nil) }
+        }
     }
 
     private func handleDispose(call: FlutterMethodCall, result: @escaping FlutterResult) {

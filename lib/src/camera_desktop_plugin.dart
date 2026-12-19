@@ -382,6 +382,7 @@ class CameraDesktopPlugin extends CameraPlatform {
     final fullRange = settings?.yuv420Range == CameraDesktopYuvRange.full;
     final fixedFrameRate = settings?.fixedFrameRate ?? false;
     final captureFormat = settings?.captureFormat;
+    final mirror = settings?.mirror ?? true;
     try {
       // Exact or fail: a request is never silently replaced by the preset.
       if (captureFormat != null &&
@@ -400,6 +401,7 @@ class CameraDesktopPlugin extends CameraPlatform {
           if (fullRange) 'yuv420Range': 'full',
           if (fixedFrameRate) 'fixedFrameRate': true,
           if (captureFormat != null) 'captureFormat': captureFormat.toMap(),
+          if (!mirror) 'mirror': false,
         },
       );
       final active = CameraDesktopActiveCaptureFormat.fromMap(
@@ -551,7 +553,10 @@ class CameraDesktopPlugin extends CameraPlatform {
   /// On Linux, this toggles the `videoflip` GStreamer element's method.
   /// On Windows, this returns a platform `unsupported` error.
   ///
-  /// Can be called while the camera is running, no restart needed.
+  /// Can be called while the camera is running, no restart needed. On macOS
+  /// the camera keeps its capture format and frame rate. To capture
+  /// unmirrored frames from the start, use [CameraDesktopSettings.mirror]
+  /// instead.
   /// Silently ignored via [MissingPluginException] if the native side
   /// has no handler for this platform.
   Future<void> setMirror(int cameraId, bool mirrored) async {
