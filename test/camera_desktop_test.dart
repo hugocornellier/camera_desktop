@@ -749,6 +749,43 @@ void main() {
       expect(fixed, isFalse);
     });
 
+    test('mirror is sent only when turned off', () async {
+      const camera = CameraDescription(
+        name: 'Test Camera (abc)',
+        lensDirection: CameraLensDirection.external,
+        sensorOrientation: 0,
+      );
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (MethodCall call) async {
+            log.add(call);
+            return switch (call.method) {
+              'create' => {'cameraId': 1, 'textureId': 1},
+              'initialize' => {'previewWidth': 2.0, 'previewHeight': 2.0},
+              _ => null,
+            };
+          });
+      addTearDown(() => plugin.setCameraSettings(camera, null));
+
+      Future<Map<Object?, Object?>> open() async {
+        final id = await plugin.createCamera(camera, ResolutionPreset.high);
+        await plugin.initializeCamera(id);
+        await plugin.dispose(id);
+        return log.lastWhere((call) => call.method == 'initialize').arguments
+            as Map<Object?, Object?>;
+      }
+
+      // The default, mirrored: not sent.
+      expect((await open()).containsKey('mirror'), isFalse);
+      plugin.setCameraSettings(camera, const CameraDesktopSettings());
+      expect((await open()).containsKey('mirror'), isFalse);
+
+      plugin.setCameraSettings(
+        camera,
+        const CameraDesktopSettings(mirror: false),
+      );
+      expect((await open())['mirror'], isFalse);
+    });
+
     test('CameraDesktopSettings compares by value', () {
       const a = CameraDesktopSettings(fixedFrameRate: true);
       expect(a, const CameraDesktopSettings(fixedFrameRate: true));
@@ -767,6 +804,13 @@ void main() {
         ),
       );
       expect(a.toString(), contains('fixedFrameRate: true'));
+
+      const b = CameraDesktopSettings(mirror: false);
+      expect(b, const CameraDesktopSettings(mirror: false));
+      expect(b.hashCode, const CameraDesktopSettings(mirror: false).hashCode);
+      expect(b, isNot(const CameraDesktopSettings()));
+      expect(const CameraDesktopSettings().mirror, isTrue);
+      expect(b.toString(), contains('mirror: false'));
     });
 
     test('a full range camera\'s fallback frames are 420f; other range '

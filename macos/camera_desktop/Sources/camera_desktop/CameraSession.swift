@@ -69,6 +69,8 @@ class CameraSession: NSObject {
     private var frameRateFixed = false
     /// The capture format the app asked for (`CameraDesktopSettings.captureFormat`).
     private var captureFormatRequest: CaptureFormatChooser.Request?
+    /// Whether frames are mirrored from the start (`CameraDesktopSettings.mirror`).
+    private var mirrorRequested = true
 
     struct CameraConfig {
         let deviceId: String
@@ -120,14 +122,17 @@ class CameraSession: NSObject {
     /// Initializes the AVCaptureSession. Responds asynchronously when the first frame arrives.
     ///
     /// With [fixedFrameRate] the camera may not slow down below its frame
-    /// rate in dim light (see `applyFrameRate`).
+    /// rate in dim light (see `applyFrameRate`). Frames are mirrored unless
+    /// [mirror] is false.
     func initialize(pixelFormat: OSType = kCVPixelFormatType_32BGRA,
                     fixedFrameRate: Bool = false,
                     captureFormat: CaptureFormatChooser.Request? = nil,
+                    mirror: Bool = true,
                     result: @escaping FlutterResult) {
         self.pixelFormat = pixelFormat
         self.fixedFrameRateRequested = fixedFrameRate
         self.captureFormatRequest = captureFormat
+        self.mirrorRequested = mirror
         AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
             guard let self = self else { return }
             if !granted {
@@ -307,11 +312,13 @@ class CameraSession: NSObject {
                                          to: device)
         }
 
-        // Mirror at the capture source so all consumers get mirrored frames.
+        // Mirror at the capture source so all consumers get mirrored frames
+        // (unless the app asked not to). Set before the session starts:
+        // changing it later makes the session reconfigure (see `setMirror`).
         if let connection = vOutput.connection(with: .video) {
             if connection.isVideoMirroringSupported {
                 connection.automaticallyAdjustsVideoMirroring = false
-                connection.isVideoMirrored = true
+                connection.isVideoMirrored = mirrorRequested
             }
         } else {
         }
@@ -518,18 +525,48 @@ class CameraSession: NSObject {
 
     // MARK: - Mirror Control
 
+    /// Whether the video connection mirrors frames (internal, for tests).
+    var isMirrored: Bool {
+        sessionQueue.sync { videoOutput?.connection(with: .video)?.isVideoMirrored ?? false }
+    }
+
     /// Toggles horizontal mirroring on the live video output connection.
     /// Can be called while the session is running, no restart needed.
-    func setMirror(mirrored: Bool) {
+    /// Calls [completion] on the session queue once it is applied.
+    ///
+    /// Changing a running connection makes the session reconfigure, which
+    /// re-applies its preset's format and frame rate. The camera's format and
+    /// frame durations (from the preset, `captureFormat`, `MediaSettings.fps`
+    /// and `fixedFrameRate`) are kept: the change is made with the device's
+    /// configuration lock held, and anything it still changed is set back.
+    func setMirror(mirrored: Bool, completion: (() -> Void)? = nil) {
         sessionQueue.async { [self] in
-            guard let connection = self.videoOutput?.connection(with: .video) else {
+            defer { completion?() }
+            guard let connection = self.videoOutput?.connection(with: .video),
+                  connection.isVideoMirroringSupported else {
                 return
             }
-            guard connection.isVideoMirroringSupported else {
+            guard let session = self.captureSession, let device = self.videoDevice,
+                  (try? device.lockForConfiguration()) != nil else {
+                connection.automaticallyAdjustsVideoMirroring = false
+                connection.isVideoMirrored = mirrored
                 return
             }
+            let format = device.activeFormat
+            let minDuration = device.activeVideoMinFrameDuration
+            let maxDuration = device.activeVideoMaxFrameDuration
+            session.beginConfiguration()
             connection.automaticallyAdjustsVideoMirroring = false
             connection.isVideoMirrored = mirrored
+            session.commitConfiguration()
+            if device.activeFormat != format { device.activeFormat = format }
+            if device.activeVideoMinFrameDuration != minDuration {
+                device.activeVideoMinFrameDuration = minDuration
+            }
+            if device.activeVideoMaxFrameDuration != maxDuration {
+                device.activeVideoMaxFrameDuration = maxDuration
+            }
+            device.unlockForConfiguration()
         }
     }
 
