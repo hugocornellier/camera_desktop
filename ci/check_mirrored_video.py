@@ -8,7 +8,9 @@ mirrored frame has blue on the left. Every frame of each file is read:
 * setting-unmirrored.mp4: every frame unmirrored;
 * toggle-off.mp4 (setMirror(false) half way): mirrored frames, then
   unmirrored ones, switching once, with at least a fifth of the frames on
-  each side.
+  each side;
+* toggle-on.mp4 (the next recording on the same camera, setMirror(true)
+  half way): unmirrored frames, then mirrored ones, the same way.
 
 Usage: python check_mirrored_video.py <dir> <width> <height>
 Needs opencv-python-headless.
@@ -60,18 +62,25 @@ def looks(path, width, height):
     return "".join(out)
 
 
+def switches_once(first, then):
+    def check(s):
+        return (
+            set(s) == {first, then}
+            and s == first * s.count(first) + then * s.count(then)
+            and min(s.count(first), s.count(then)) >= len(s) // 5
+        )
+
+    return check
+
+
 def main():
     directory, width, height = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
     failed = False
     for name, check in (
         ("default-mirrored", lambda s: set(s) == {"M"}),
         ("setting-unmirrored", lambda s: set(s) == {"U"}),
-        (
-            "toggle-off",
-            lambda s: set(s) == {"M", "U"}
-            and s == "M" * s.count("M") + "U" * s.count("U")
-            and min(s.count("M"), s.count("U")) >= len(s) // 5,
-        ),
+        ("toggle-off", switches_once("M", "U")),
+        ("toggle-on", switches_once("U", "M")),
     ):
         s = looks(f"{directory}/{name}.mp4", width, height)
         ok = len(s) >= 30 and check(s)
