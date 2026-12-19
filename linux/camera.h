@@ -186,6 +186,9 @@ class Camera {
 
   // fixedFrameRate, set by Initialize; main thread only.
   bool frame_rate_fixed_requested_ = false;
+  // CameraDesktopSettings.mirror, then the last setMirror: the videoflip
+  // method a (re)built pipeline starts with.
+  std::atomic<bool> mirrored_{true};
   frame_rate_hold::HoldResult frame_rate_hold_;
 
   // FFI image stream shared buffer.

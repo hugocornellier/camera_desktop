@@ -58,23 +58,6 @@ inline void SwapRBChannels(uint8_t* data, int width, int height) {
   }
 }
 
-// Mirrors every row of a tightly packed 4-byte-per-pixel image in place.
-inline void FlipHorizontal(uint8_t* data, int width, int height) {
-  for (int y = 0; y < height; ++y) {
-    uint8_t* row =
-        data + static_cast<size_t>(y) * static_cast<size_t>(width) * 4;
-    int l = 0, r = width - 1;
-    while (l < r) {
-      uint8_t tmp[4];
-      std::memcpy(tmp, row + l * 4, 4);
-      std::memcpy(row + l * 4, row + r * 4, 4);
-      std::memcpy(row + r * 4, tmp, 4);
-      ++l;
-      --r;
-    }
-  }
-}
-
 // Per-frame output ordering for a packed BGRA camera frame: hands the frame
 // to |on_stream_frame| unchanged (BGRA, matching ImageFormatGroup.bgra8888)
 // when |streaming|, and only then swaps it in place to the RGBA that
