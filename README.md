@@ -264,24 +264,32 @@ No additional setup required.
 | Custom FPS | Yes | Yes | Yes |
 | Video bitrate control | Yes | Yes | Yes |
 | Audio bitrate control | Yes | Yes | Yes |
-| Mirror control | Yes | Yes | No (handled in Flutter) |
+| Mirror control | Yes | Yes | Yes |
 
 ## Mirror / Flip Behavior
 
-On **macOS** and **Linux**, the preview frames are mirrored at the native capture
-level (like a webcam selfie view), so `buildPreview()` returns the texture as-is.
+On every platform the camera's frames are mirrored natively (like a webcam
+selfie view), so `buildPreview()` returns the texture as-is. The preview, image
+stream frames, photos and recordings all come from the same mirrored frames:
+
+* **macOS**: the capture connections' `isVideoMirrored`.
+* **Linux**: a GStreamer `videoflip` element before the preview, photo and
+  recording branches.
+* **Windows**: a Media Foundation effect on the capture engine's source
+  (`IMFCaptureSource::AddEffect`), before the preview and record sinks.
+
 The mirror state can be toggled at runtime via `setMirror()`:
 
 ```dart
 import 'package:camera_desktop/camera_desktop.dart';
 
-// Toggle mirror at runtime (macOS & Linux only)
 final plugin = CameraDesktopPlugin();
 await plugin.setMirror(cameraId, false); // disable mirror
 await plugin.setMirror(cameraId, true);  // re-enable mirror
 ```
 
-The camera keeps its capture format and frame rate when mirroring changes.
+The camera keeps its capture format, size and frame rate when mirroring
+changes, and a recording in progress follows the change.
 
 To capture unmirrored frames from the start (for image analysis, for example),
 set `mirror: false` before the camera is initialized instead:
@@ -290,27 +298,11 @@ set `mirror: false` before the camera is initialized instead:
 plugin.setCameraSettings(camera, const CameraDesktopSettings(mirror: false));
 ```
 
-On **Windows**, the native backend does not mirror, so `buildPreview()` wraps the
-preview in a horizontal `Transform` in Flutter:
-
-```dart
-if (Platform.isWindows) {
-  return Transform(
-    alignment: Alignment.center,
-    transform: Matrix4.diagonal3Values(-1, 1, 1),
-    child: Texture(textureId: textureId),
-  );
-}
-```
-
-The same applies to video playback. Recorded files from macOS/Linux are already
-mirrored, while Windows recordings need a Flutter-side flip if you want a
-mirror-style playback.
-
-Image stream frames on macOS and Linux come from the same mirrored capture as
-the preview and follow `setMirror()`. On Windows the mirroring is applied only
-to the preview widget, so stream frames are **not** mirrored: flip any overlay
-you draw from stream coordinates on top of the Windows preview.
+Before 3.0.0, Windows did not mirror natively: `buildPreview()` flipped the
+preview widget with a `Transform`, while stream frames, photos and recordings
+were not mirrored. Apps that flipped Windows stream coordinates, photos or
+recordings themselves to match the preview should stop doing so, and apps
+that wrapped the preview in their own flip on Windows should drop it too.
 
 ## Image Stream Format
 
@@ -411,7 +403,7 @@ Query what the current platform supports at runtime:
 import 'package:camera_desktop/camera_desktop.dart';
 
 final caps = await CameraDesktopPlugin().getPlatformCapabilities();
-// caps['supportsMirrorControl'] == true  (macOS & Linux)
+// caps['supportsMirrorControl'] == true
 // caps['supportsVideoFpsControl'] == true
 // caps['supportsVideoBitrateControl'] == true
 // caps['supportsAudioBitrateControl'] == true

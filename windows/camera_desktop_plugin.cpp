@@ -259,7 +259,7 @@ void CameraDesktopPlugin::HandleGetPlatformCapabilities(
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
   result->Success(flutter::EncodableValue(flutter::EncodableMap{
       {flutter::EncodableValue("supportsMirrorControl"),
-       flutter::EncodableValue(false)},
+       flutter::EncodableValue(true)},
       {flutter::EncodableValue("supportsVideoFpsControl"),
        flutter::EncodableValue(true)},
       {flutter::EncodableValue("supportsVideoBitrateControl"),
@@ -502,6 +502,10 @@ void CameraDesktopPlugin::HandleInitialize(
   auto fixed_it = args.find(flutter::EncodableValue("fixedFrameRate"));
   const bool* fixed_frame_rate =
       fixed_it == args.end() ? nullptr : std::get_if<bool>(&fixed_it->second);
+  // CameraDesktopSettings.mirror: Dart sends it only when it is false.
+  auto mirror_it = args.find(flutter::EncodableValue("mirror"));
+  const bool* mirror =
+      mirror_it == args.end() ? nullptr : std::get_if<bool>(&mirror_it->second);
   // CameraDesktopSettings.captureFormat: exactly this format, or fail.
   capture_format::Request format_request;
   auto format_it = args.find(flutter::EncodableValue("captureFormat"));
@@ -517,7 +521,8 @@ void CameraDesktopPlugin::HandleInitialize(
                          string_arg("imageFormatGroup"),
                          string_arg("yuv420Range")),
                      fixed_frame_rate != nullptr && *fixed_frame_rate,
-                     has_format ? &format_request : nullptr);
+                     has_format ? &format_request : nullptr,
+                     mirror == nullptr || *mirror);
 }
 
 void CameraDesktopPlugin::HandleTakePicture(
@@ -609,9 +614,12 @@ void CameraDesktopPlugin::HandleSetMirror(
     result->Error("invalid_args", "mirrored is required");
     return;
   }
-  (void)mirrored;
-
-  result->Error("unsupported", "Mirror control is not supported on Windows.");
+  if (!camera->SetMirror(*mirrored)) {
+    result->Error("mirror_failed",
+                  "This camera's frames could not be mirrored.");
+    return;
+  }
+  result->Success(flutter::EncodableValue(nullptr));
 }
 
 void CameraDesktopPlugin::HandleDispose(

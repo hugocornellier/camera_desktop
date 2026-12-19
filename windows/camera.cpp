@@ -715,11 +715,82 @@ HRESULT Camera::StartPreviewInternal() {
       DebugLog("StartPreviewInternal: SetCurrentDeviceMediaType failed (non-fatal) " +
                HrToString(set_hr));
     }
+    // Mirroring happens in the capture source, before the preview and record
+    // sinks, so every output gets the same frames (see mirror_transform.h).
+    HRESULT mirror_hr = AddMirrorEffects(source.Get());
+    if (FAILED(mirror_hr)) {
+      DebugLog("StartPreviewInternal: no mirror effect, frames stay "
+               "unmirrored " + HrToString(mirror_hr));
+    }
   }
 
   hr = capture_engine_->StartPreview();
   DebugLog("StartPreviewInternal: StartPreview hr=" + HrToString(hr));
   return hr;
+}
+
+HRESULT Camera::AddMirrorEffects(IMFCaptureSource* source) {
+  std::vector<ComPtr<MirrorTransform>> effects;
+  HRESULT result = S_OK;
+  DWORD count = 0;
+  HRESULT hr = source->GetDeviceStreamCount(&count);
+  if (FAILED(hr)) result = hr;
+  const bool mirrored = mirrored_.load();
+  for (DWORD i = 0; SUCCEEDED(hr) && i < count; ++i) {
+    MF_CAPTURE_ENGINE_STREAM_CATEGORY category =
+        MF_CAPTURE_ENGINE_STREAM_CATEGORY_UNSUPPORTED;
+    if (FAILED(source->GetDeviceStreamCategory(i, &category))) continue;
+    // Preview and record read the video preview / capture streams; stills
+    // are taken from preview frames, so photo streams are left alone.
+    if (category != MF_CAPTURE_ENGINE_STREAM_CATEGORY_VIDEO_PREVIEW &&
+        category != MF_CAPTURE_ENGINE_STREAM_CATEGORY_VIDEO_CAPTURE) {
+      continue;
+    }
+    ComPtr<IMFMediaType> current;
+    source->GetCurrentDeviceMediaType(i, &current);
+    source->RemoveAllEffects(i);
+    ComPtr<MirrorTransform> effect =
+        Microsoft::WRL::Make<MirrorTransform>(current.Get(), mirrored);
+    if (!effect) {
+      result = E_OUTOFMEMORY;
+      continue;
+    }
+    capture_format::Mode mode;
+    const std::string type_name =
+        current && capture_formats::ModeOfType(current.Get(), &mode)
+            ? mode.raw + " " + std::to_string(mode.width) + "x" +
+                  std::to_string(mode.height)
+            : std::string("unknown type");
+    HRESULT add_hr =
+        source->AddEffect(i, static_cast<IMFTransform*>(effect.Get()));
+    DebugLog("AddMirrorEffects: stream " + std::to_string(i) + " (" +
+             type_name + ", category " + std::to_string(static_cast<int>(category)) +
+             ") AddEffect " + HrToString(add_hr));
+    if (SUCCEEDED(add_hr)) {
+      effects.push_back(effect);
+    } else {
+      result = add_hr;
+    }
+  }
+  std::lock_guard<std::mutex> lk(mirror_mutex_);
+  mirror_effects_tried_ = true;
+  mirror_effects_ = std::move(effects);
+  if (mirror_effects_.empty()) return FAILED(result) ? result : E_FAIL;
+  return S_OK;
+}
+
+bool Camera::SetMirror(bool mirrored) {
+  std::lock_guard<std::mutex> lk(mirror_mutex_);
+  // Before the effects exist, Initialize's value is simply replaced.
+  if (!mirror_effects_tried_) {
+    mirrored_.store(mirrored);
+    return true;
+  }
+  if (mirror_effects_.empty()) return false;
+  mirrored_.store(mirrored);
+  for (auto& effect : mirror_effects_) effect->SetMirrored(mirrored);
+  DebugLog("Camera::SetMirror " + std::string(mirrored ? "on" : "off"));
+  return true;
 }
 
 // ============================================================================
@@ -729,7 +800,7 @@ HRESULT Camera::StartPreviewInternal() {
 void Camera::Initialize(
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result,
     pixel_utils::StreamFormat stream_format, bool fixed_frame_rate,
-    const capture_format::Request* format_request) {
+    const capture_format::Request* format_request, bool mirror) {
   {
     std::lock_guard<std::mutex> lk(state_mutex_);
     if (state_ != CameraState::kCreated) {
@@ -744,6 +815,7 @@ void Camera::Initialize(
   init_error_message_.clear();
   stream_format_.store(stream_format);
   fixed_frame_rate_requested_.store(fixed_frame_rate);
+  mirrored_.store(mirror);
 
   {
     std::lock_guard<std::mutex> lk(pending_mutex_);
@@ -1035,7 +1107,8 @@ void Camera::OnPreviewSample(IMFSample* sample) {
 
   BYTE* data = packed_frame_.data();
 
-  // Snapshot for photo capture (natural BGRA, mirroring handled in Flutter).
+  // Snapshot for photo capture (BGRA; already mirrored by the capture
+  // source effect when mirroring is on, like the preview).
   {
     std::lock_guard<std::mutex> lk(latest_frame_mutex_);
     latest_frame_.resize(packed_len);
@@ -1195,9 +1268,8 @@ void Camera::TakePicture(
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
         async_result(raw_result);
 
-    // Keep saved stills mirror-consistent with the preview UI.
-    pixel_utils::FlipHorizontal(frame_copy.data(), width, height);
-
+    // The frame is a preview frame, so it is mirrored exactly when the
+    // preview is (the capture source effect did it).
     std::wstring path = PhotoHandler::GeneratePath(camera_id);
     DebugLog("TakePicture: writing to " + WstrToUtf8(path));
     std::string  write_error;
@@ -1678,6 +1750,10 @@ void Camera::DisposeInternal() {
   ReleaseFrameRate();
 
   preview_sink_.Reset();
+  {
+    std::lock_guard<std::mutex> lk(mirror_mutex_);
+    mirror_effects_.clear();
+  }
   base_preview_media_type_.Reset();
   base_capture_media_type_.Reset();
   dxgi_device_manager_.Reset();

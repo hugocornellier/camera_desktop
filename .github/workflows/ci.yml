@@ -179,7 +179,8 @@ jobs:
 
   # Pure C++ unit tests for the pixel helpers behind the image stream (issue
   # #9): channel order, stride/bottom-up handling, and stream-vs-texture
-  # ordering; and for the Windows media type choice behind MediaSettings.fps.
+  # ordering; for the Windows media type choice behind MediaSettings.fps; and
+  # for the row mirroring of the Windows mirror effect (setMirror).
   # No Flutter or camera needed.
   test-native-linux:
     runs-on: ubuntu-latest
@@ -200,6 +201,12 @@ jobs:
             test/native/windows_frame_rate_selection_test.cc \
             -o windows_frame_rate_selection_test
           ./windows_frame_rate_selection_test
+          g++ -std=c++17 -Wall -Wextra -Werror -Wconversion \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iwindows -Itest/native \
+            test/native/windows_mirror_utils_test.cc \
+            -o windows_mirror_utils_test
+          ./windows_mirror_utils_test
           for t in linux windows; do
             g++ -std=c++17 -Wall -Wextra -Werror -Wconversion \
               -fsanitize=address,undefined -fno-sanitize-recover=all \
@@ -237,7 +244,9 @@ jobs:
           cl /nologo /std:c++17 /W4 /WX /EHsc /utf-8 /Iwindows /Itest\native test\native\frame_rate_hold_test.cc /Fe:windows_frame_rate_hold_test.exe || exit /b 1
           windows_frame_rate_hold_test.exe || exit /b 1
           cl /nologo /std:c++17 /W4 /WX /EHsc /utf-8 /Iwindows /Itest\native test\native\capture_format_chooser_test.cc /Fe:windows_capture_format_chooser_test.exe || exit /b 1
-          windows_capture_format_chooser_test.exe
+          windows_capture_format_chooser_test.exe || exit /b 1
+          cl /nologo /std:c++17 /W4 /WX /EHsc /utf-8 /Iwindows /Itest\native test\native\windows_mirror_utils_test.cc /Fe:windows_mirror_utils_test.exe || exit /b 1
+          windows_mirror_utils_test.exe
       # /O2, as CMake builds Windows release apps and plugins.
       - name: Time the yuv420 (NV12) stream conversion
         shell: cmd
@@ -254,7 +263,10 @@ jobs:
   # is reported not held (the loopback camera has no auto exposure priority).
   # Last, two loopback cameras fed different formats (YUY2 640x480 at 30 fps
   # and UYVY 320x240 at 15 fps) check capture format listing and
-  # selection (CameraDesktopSettings.captureFormat).
+  # selection (CameraDesktopSettings.captureFormat). Then one camera is fed a
+  # red | blue picture, and the mirror test checks frames, photos and
+  # recordings are mirrored by default, unmirrored with
+  # CameraDesktopSettings.mirror false, and follow setMirror.
   test-linux-stream-e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -378,9 +390,65 @@ jobs:
           cd example
           xvfb-run -a flutter test integration_test/preset_size_test.dart \
             -d linux --dart-define=PRESET_SIZE_TEST_CAMERA=linux-loopback
+      # Recording needs an H.264 encoder (x264enc) and h264parse, which the
+      # steps above do without.
+      - name: Install an H.264 encoder for the mirror test's recordings
+        run: |
+          sudo apt-get install -y \
+            gstreamer1.0-plugins-ugly gstreamer1.0-plugins-bad
+      - name: Feed the virtual camera a red | blue picture
+        run: |
+          sudo pkill -f "gst-launch-1.0" || true
+          for i in $(seq 1 10); do
+            sudo rmmod v4l2loopback 2>/dev/null && break
+            sleep 1
+          done
+          sudo modprobe v4l2loopback devices=1 video_nr=10 \
+            card_label="CI Split Camera" exclusive_caps=1
+          sudo udevadm settle
+          sudo chmod 666 /dev/video10
+          # Left half red, right half blue, as the camera sees it: one
+          # 640x480 YUY2 frame (BT.601 red and blue) that imagefreeze
+          # repeats live at 30 fps. (A compositor of two videotestsrcs
+          # crashed or failed to negotiate on some runners.)
+          python3 - <<'PY'
+          red = bytes([81, 90, 81, 240])
+          blue = bytes([41, 240, 41, 110])
+          open("split.yuy2", "wb").write((red * 160 + blue * 160) * 480)
+          PY
+          sudo nohup gst-launch-1.0 -q filesrc location=split.yuy2 \
+            blocksize=614400 \
+            ! rawvideoparse width=640 height=480 format=yuy2 framerate=30/1 \
+            ! imagefreeze is-live=true \
+            ! video/x-raw,format=YUY2,width=640,height=480,framerate=30/1 \
+            ! v4l2sink device=/dev/video10 \
+            > feeder-split.log 2>&1 &
+          for i in $(seq 1 30); do
+            if v4l2-ctl -d /dev/video10 --all 2>/dev/null \
+                | grep -q "Video Capture"; then
+              break
+            fi
+            sleep 1
+          done
+          sudo chmod 666 /dev/video10
+          v4l2-ctl -d /dev/video10 --all | grep -q "Video Capture" \
+            || { echo "::error::virtual camera is not producing frames"; cat feeder-split.log; exit 1; }
+      - name: Run the mirror integration test
+        run: |
+          cd example
+          xvfb-run -a flutter test integration_test/mirror_pattern_test.dart \
+            -d linux --dart-define=MIRROR_TEST_CAMERA=linux-loopback \
+            --dart-define=MIRROR_TEST_VIDEO_DIR="$GITHUB_WORKSPACE/mirror-videos"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check the mirror test's recordings
+        run: |
+          pip install opencv-python-headless
+          python ci/check_mirrored_video.py mirror-videos 640 480
       - name: Feeder log
         if: always()
-        run: cat feeder.log feeder-a.log feeder-b.log || true
+        run: cat feeder.log feeder-split.log feeder-a.log feeder-b.log || true
 
   # End-to-end image stream check on Windows without a webcam: the plugin is
   # built with a test-only fake camera (solid red YUY2 frames at 15, 30 or 60
@@ -394,7 +462,11 @@ jobs:
   # the fake camera's capture formats (YUY2 and NV12, in three sizes) and
   # captures in the ones CameraDesktopSettings.captureFormat selects. A fourth
   # adds NV12 sizes up to 5000x4000 (CAMERA_DESKTOP_FAKE_CAMERA_LARGE_SIZES)
-  # and checks the size every ResolutionPreset selects.
+  # and checks the size every ResolutionPreset selects. A fifth shows the
+  # fake camera a red | blue picture (CAMERA_DESKTOP_FAKE_CAMERA_PATTERN) and
+  # checks frames, photos and recordings are mirrored by default, unmirrored
+  # with CameraDesktopSettings.mirror false, and follow setMirror, in YUY2 and
+  # again in motion JPEG (CAMERA_DESKTOP_FAKE_CAMERA_MJPG).
   test-windows-stream-e2e:
     runs-on: windows-latest
     timeout-minutes: 30
@@ -468,6 +540,38 @@ jobs:
           flutter test integration_test/preset_size_test.dart \
             -d windows --dart-define=PRESET_SIZE_TEST_CAMERA=windows-fake-large -v 2>&1 \
             | tee ../e2e-preset-size.log | grep -E "preset-size|tests? passed|failed|Error|Exception"
+      - name: Run the mirror integration test
+        shell: bash
+        env:
+          CAMERA_DESKTOP_FAKE_CAMERA_PATTERN: split
+        run: |
+          set -o pipefail
+          cd example
+          flutter test integration_test/mirror_pattern_test.dart \
+            -d windows --dart-define=MIRROR_TEST_CAMERA=windows-fake \
+            --dart-define=MIRROR_TEST_VIDEO_DIR="$GITHUB_WORKSPACE/mirror-videos" -v 2>&1 \
+            | tee ../e2e-mirror.log | grep -E "mirror-pattern|tests? passed|failed|Error|Exception"
+      - name: Run the mirror integration test on a motion JPEG format
+        shell: bash
+        env:
+          CAMERA_DESKTOP_FAKE_CAMERA_PATTERN: split
+          CAMERA_DESKTOP_FAKE_CAMERA_MJPG: "1"
+        run: |
+          set -o pipefail
+          cd example
+          flutter test integration_test/mirror_pattern_test.dart \
+            -d windows --dart-define=MIRROR_TEST_CAMERA=windows-fake-mjpg \
+            --dart-define=MIRROR_TEST_VIDEO_DIR="$GITHUB_WORKSPACE/mirror-videos-mjpg" -v 2>&1 \
+            | tee ../e2e-mirror-mjpg.log | grep -E "mirror-pattern|tests? passed|failed|Error|Exception"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check the mirror test's recordings
+        shell: bash
+        run: |
+          pip install opencv-python-headless
+          python ci/check_mirrored_video.py mirror-videos 640 480
+          python ci/check_mirrored_video.py mirror-videos-mjpg 640 480
       - name: Plugin and fake camera log
         if: always()
         shell: bash
@@ -476,3 +580,5 @@ jobs:
           grep -E "camera_desktop/windows|yuv420-test|error C[0-9]|error LNK|warning C[0-9]" e2e-yuv420.log | tail -120 || true
           grep -E "camera_desktop/windows|capture-format|error C[0-9]|error LNK|warning C[0-9]" e2e-capture-format.log | tail -200 || true
           grep -E "camera_desktop/windows|preset-size|error C[0-9]|error LNK|warning C[0-9]" e2e-preset-size.log | tail -200 || true
+          grep -E "camera_desktop/windows|mirror-pattern|error C[0-9]|error LNK|warning C[0-9]" e2e-mirror.log | tail -200 || true
+          grep -E "camera_desktop/windows|mirror-pattern|error C[0-9]|error LNK|warning C[0-9]" e2e-mirror-mjpg.log | tail -200 || true
