@@ -1,0 +1,54 @@
+name: m300 pr34 targeted
+
+on:
+  push:
+    branches: ['ci/m300-**']
+
+jobs:
+  test-dart:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rep: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - run: flutter pub get
+      - name: PR 34's Dart unit tests only
+        run: |
+          flutter test test/camera_desktop_test.dart \
+            --plain-name 'mirror is sent only when turned off'
+          flutter test test/camera_desktop_test.dart \
+            --plain-name 'CameraDesktopSettings compares by value'
+
+  macos-native:
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rep: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Prefetch media_kit native archives
+        uses: ./.github/actions/prefetch-media-kit
+        with:
+          platform: macos
+      - run: cd example && flutter build macos --debug
+      - name: Run MirrorTests only
+        run: |
+          set -o pipefail
+          cd example/macos
+          xcodebuild test \
+            -workspace Runner.xcworkspace \
+            -scheme Runner \
+            -configuration Debug \
+            -only-testing:RunnerTests/MirrorTests 2>&1 | tee ../../xctest.log | tail -40
+          grep -E "Test Case .*MirrorTests" ../../xctest.log
+          grep -qE "Test Case .*MirrorTests.*(passed|skipped)" ../../xctest.log \
+            || { echo "::error::MirrorTests did not run"; exit 1; }
