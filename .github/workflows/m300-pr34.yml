@@ -49,6 +49,6 @@ jobs:
             -scheme Runner \
             -configuration Debug \
             -only-testing:RunnerTests/MirrorTests 2>&1 | tee ../../xctest.log | tail -40
-          grep -E "Test Case .*MirrorTests" ../../xctest.log
-          grep -qE "Test Case .*MirrorTests.*(passed|skipped)" ../../xctest.log \
+          grep -iE "Test case 'MirrorTests" ../../xctest.log
+          [ "$(grep -icE "Test case 'MirrorTests\..*' (passed|skipped)" ../../xctest.log)" = 2 ] \
             || { echo "::error::MirrorTests did not run"; exit 1; }
