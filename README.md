@@ -30,7 +30,7 @@ Add `camera_desktop` alongside `camera` in your `pubspec.yaml`:
 ```yaml
 dependencies:
   camera: ^0.11.0
-  camera_desktop: ^2.5.0
+  camera_desktop: ^3.0.0
 ```
 
 That's it. All three desktop platforms are covered, no additional packages needed.
@@ -94,9 +94,15 @@ The preset is a height limit: the camera's biggest (tallest, then widest)
 format within it that reaches 15 fps is used, at that size's highest frame
 rate. If none reaches 15 fps, the biggest within the limit at any rate; if
 none fits, the camera's smallest. Only formats wider than tall count, unless
-the camera has none. Frames arrive at the format's own size, never scaled. A
-`CameraDesktopSettings.captureFormat` request (see below) replaces the
-preset's choice.
+the camera has none. A `CameraDesktopSettings.captureFormat` request (see
+below) replaces the preset's choice.
+
+Presets are targets, as the `camera` docs say, not exact sizes: frames arrive
+at the real camera format's own size and are never scaled. A camera with
+nothing as small as `low` or `medium` delivers its smallest real size for
+them. For example, on a MacBook camera whose smallest format is 640x480,
+`low` and `medium` both give 640x480. Read the size from the frames (or
+`activeCaptureFormat`) rather than assuming it from the preset.
 
 #### Frame rate
 
@@ -181,8 +187,9 @@ final active = plugin.activeCaptureFormat(cameraId); // controller.cameraId
 ```
 
 - **Exact or fail:** the camera captures at exactly that size (and encoding,
-  when given), and frames are delivered at that size. When the camera has no such format, initializing throws a
-  `CameraException` with code `capture_format_unavailable`; where the camera
+  when given), and frames are delivered at that size. When the camera has no
+  such format, initializing throws a `CameraException` with code
+  `capture_format_unavailable`; where the camera
   or platform can't select formats, `capture_format_unsupported`.
 - **Ties:** when several formats match, the first in the camera's order that
   supports the frame rate is used, else the first. The rate falls back as for
@@ -300,9 +307,11 @@ plugin.setCameraSettings(camera, const CameraDesktopSettings(mirror: false));
 
 Before 3.0.0, Windows did not mirror natively: `buildPreview()` flipped the
 preview widget with a `Transform`, while stream frames, photos and recordings
-were not mirrored. Apps that flipped Windows stream coordinates, photos or
-recordings themselves to match the preview should stop doing so, and apps
-that wrapped the preview in their own flip on Windows should drop it too.
+were not mirrored. From 3.0.0 they are all mirrored by default. Apps that
+flipped Windows stream coordinates, photos or recordings themselves to match
+the preview should stop doing so. To keep the old unmirrored Windows frames,
+photos and recordings, use `CameraDesktopSettings(mirror: false)` (the
+preview is then unmirrored too).
 
 ## Image Stream Format
 
