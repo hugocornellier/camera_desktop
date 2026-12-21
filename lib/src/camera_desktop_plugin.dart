@@ -61,9 +61,13 @@ class CameraDesktopPlugin extends CameraPlatform {
     }
   }
 
-  /// Whether to mirror the preview horizontally (like a mirror).
-  /// Defaults to `true`. Set to `false` to show the unmirrored camera image.
-  @Deprecated('Mirroring is now handled at the native capture level.')
+  /// Has no effect: mirroring is done natively on every platform.
+  ///
+  /// Use [CameraDesktopSettings.mirror] before a camera is initialized, or
+  /// [setMirror] while it runs.
+  @Deprecated(
+    'Has no effect. Use CameraDesktopSettings.mirror or setMirror instead.',
+  )
   final bool mirrorPreview;
 
   /// Whether the native → Dart method-call handler has been installed.
