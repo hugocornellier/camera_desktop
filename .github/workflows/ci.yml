@@ -292,7 +292,7 @@ jobs:
             gstreamer1.0-plugins-good \
             gstreamer1.0-tools \
             libmpv-dev \
-            xvfb v4l-utils \
+            xvfb v4l-utils ffmpeg \
             "linux-headers-$(uname -r)" \
             $extra \
             v4l2loopback-dkms
@@ -313,41 +313,31 @@ jobs:
           ls -l /dev/video*
       - name: Feed it a solid red picture
         run: |
-          sudo nohup gst-launch-1.0 -q videotestsrc pattern=red is-live=true \
-            ! video/x-raw,format=YUY2,width=640,height=480,framerate=30/1 \
-            ! v4l2sink device=/dev/video10 > feeder.log 2>&1 &
-          # With exclusive_caps=1 the node only advertises CAPTURE once a
-          # producer is streaming, so wait for that before running the test.
-          for i in $(seq 1 30); do
-            if v4l2-ctl -d /dev/video10 --all 2>/dev/null \
-                | grep -q "Video Capture"; then
-              break
-            fi
-            sleep 1
-          done
-          sudo chmod 666 /dev/video10
-          ls -l /dev/video10
+          # ci/fake_camera.sh says why this is not a gst-launch v4l2sink. Each
+          # test step below first checks that the feeder is still running.
+          ci/fake_camera.sh start /dev/video10 yuyv422 640 480 30 red
           v4l2-ctl -d /dev/video10 --all | head -40
-          v4l2-ctl -d /dev/video10 --all | grep -q "Video Capture" \
-            || { echo "::error::virtual camera is not producing frames"; cat feeder.log; exit 1; }
       - name: Run the stream format integration test
         run: |
+          ci/fake_camera.sh check
           cd example
           xvfb-run -a flutter test integration_test/image_stream_format_test.dart \
             -d linux --dart-define=EXPECT_RED_CAMERA=true
       - name: Run the yuv420 (NV12) stream integration test
         run: |
+          ci/fake_camera.sh check
           cd example
           xvfb-run -a flutter test integration_test/image_stream_yuv420_test.dart \
             -d linux --dart-define=EXPECT_RED_CAMERA=true
       - name: Run the frame rate integration test
         run: |
+          ci/fake_camera.sh check
           cd example
           xvfb-run -a flutter test integration_test/frame_rate_test.dart \
             -d linux --dart-define=FRAME_RATE_TEST_CAMERA=linux-loopback
       - name: Create two virtual cameras in different formats
         run: |
-          sudo pkill -f "gst-launch-1.0" || true
+          ci/fake_camera.sh stop
           for i in $(seq 1 10); do
             sudo rmmod v4l2loopback 2>/dev/null && break
             sleep 1
@@ -356,37 +346,21 @@ jobs:
             card_label="CI Camera A","CI Camera B" exclusive_caps=1,1
           sudo udevadm settle
           sudo chmod 666 /dev/video10 /dev/video11
-          sudo nohup gst-launch-1.0 -q videotestsrc pattern=red is-live=true \
-            ! video/x-raw,format=YUY2,width=640,height=480,framerate=30/1 \
-            ! v4l2sink device=/dev/video10 > feeder-a.log 2>&1 &
-          # v4l2sink takes raw video only, so the second camera is UYVY
-          # (not motion JPEG).
-          sudo nohup gst-launch-1.0 -q videotestsrc pattern=green is-live=true \
-            ! video/x-raw,format=UYVY,width=320,height=240,framerate=15/1 \
-            ! v4l2sink device=/dev/video11 > feeder-b.log 2>&1 &
-          for dev in /dev/video10 /dev/video11; do
-            for i in $(seq 1 30); do
-              if v4l2-ctl -d "$dev" --all 2>/dev/null \
-                  | grep -q "Video Capture"; then
-                break
-              fi
-              sleep 1
-            done
-          done
-          sudo chmod 666 /dev/video10 /dev/video11
+          ci/fake_camera.sh start /dev/video10 yuyv422 640 480 30 red
+          ci/fake_camera.sh start /dev/video11 uyvy422 320 240 15 green
           for dev in /dev/video10 /dev/video11; do
             v4l2-ctl -d "$dev" --all | head -30
             v4l2-ctl -d "$dev" --list-formats-ext || true
-            v4l2-ctl -d "$dev" --all | grep -q "Video Capture" \
-              || { echo "::error::$dev is not producing frames"; cat feeder-a.log feeder-b.log; exit 1; }
           done
       - name: Run the capture format integration test
         run: |
+          ci/fake_camera.sh check
           cd example
           xvfb-run -a flutter test integration_test/capture_format_test.dart \
             -d linux --dart-define=CAPTURE_FORMAT_TEST_CAMERA=linux-loopback
       - name: Run the resolution preset integration test
         run: |
+          ci/fake_camera.sh check
           cd example
           xvfb-run -a flutter test integration_test/preset_size_test.dart \
             -d linux --dart-define=PRESET_SIZE_TEST_CAMERA=linux-loopback
@@ -398,7 +372,7 @@ jobs:
             gstreamer1.0-plugins-ugly gstreamer1.0-plugins-bad
       - name: Feed the virtual camera a red | blue picture
         run: |
-          sudo pkill -f "gst-launch-1.0" || true
+          ci/fake_camera.sh stop
           for i in $(seq 1 10); do
             sudo rmmod v4l2loopback 2>/dev/null && break
             sleep 1
@@ -407,34 +381,11 @@ jobs:
             card_label="CI Split Camera" exclusive_caps=1
           sudo udevadm settle
           sudo chmod 666 /dev/video10
-          # Left half red, right half blue, as the camera sees it: one
-          # 640x480 YUY2 frame (BT.601 red and blue) that imagefreeze
-          # repeats live at 30 fps. (A compositor of two videotestsrcs
-          # crashed or failed to negotiate on some runners.)
-          python3 - <<'PY'
-          red = bytes([81, 90, 81, 240])
-          blue = bytes([41, 240, 41, 110])
-          open("split.yuy2", "wb").write((red * 160 + blue * 160) * 480)
-          PY
-          sudo nohup gst-launch-1.0 -q filesrc location=split.yuy2 \
-            blocksize=614400 \
-            ! rawvideoparse width=640 height=480 format=yuy2 framerate=30/1 \
-            ! imagefreeze is-live=true \
-            ! video/x-raw,format=YUY2,width=640,height=480,framerate=30/1 \
-            ! v4l2sink device=/dev/video10 \
-            > feeder-split.log 2>&1 &
-          for i in $(seq 1 30); do
-            if v4l2-ctl -d /dev/video10 --all 2>/dev/null \
-                | grep -q "Video Capture"; then
-              break
-            fi
-            sleep 1
-          done
-          sudo chmod 666 /dev/video10
-          v4l2-ctl -d /dev/video10 --all | grep -q "Video Capture" \
-            || { echo "::error::virtual camera is not producing frames"; cat feeder-split.log; exit 1; }
+          # Left half red, right half blue, as the camera sees it.
+          ci/fake_camera.sh start /dev/video10 yuyv422 640 480 30 red blue
       - name: Run the mirror integration test
         run: |
+          ci/fake_camera.sh check
           cd example
           xvfb-run -a flutter test integration_test/mirror_pattern_test.dart \
             -d linux --dart-define=MIRROR_TEST_CAMERA=linux-loopback \
@@ -446,9 +397,9 @@ jobs:
         run: |
           pip install opencv-python-headless
           python ci/check_mirrored_video.py mirror-videos 640 480
-      - name: Feeder log
+      - name: Feeder state and logs
         if: always()
-        run: cat feeder.log feeder-split.log feeder-a.log feeder-b.log || true
+        run: ci/fake_camera.sh logs
 
   # End-to-end image stream check on Windows without a webcam: the plugin is
   # built with a test-only fake camera (solid red YUY2 frames at 15, 30 or 60
