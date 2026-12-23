@@ -214,8 +214,9 @@ class CameraSession: NSObject {
 
         // Add audio input if enabled.
         if config.enableAudio {
-            let audioDevices = AVCaptureDevice.captureDevices(mediaType: .audio)
-            let audioDevice = audioDevices.first
+            // The first listed device can be a virtual one that records silence.
+            let audioDevice = AVCaptureDevice.default(for: .audio)
+                ?? AVCaptureDevice.captureDevices(mediaType: .audio).first
             if let audioDevice = audioDevice {
                 do {
                     let audioInput = try AVCaptureDeviceInput(device: audioDevice)

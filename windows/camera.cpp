@@ -3,6 +3,7 @@
 #include <comdef.h>
 #include <flutter/standard_method_codec.h>
 #include <mfobjects.h>
+#include <mmdeviceapi.h>
 #include <objbase.h>
 #include <windows.h>
 
@@ -382,58 +383,17 @@ HRESULT Camera::CreateCaptureEngine() {
   // Audio device source, best-effort (non-fatal).
   ComPtr<IMFMediaSource> audio_source;
   if (config_.enable_audio) {
-    DebugLog("CreateCaptureEngine: enumerating audio devices");
-    ComPtr<IMFAttributes> aud_enum_attrs;
-    if (SUCCEEDED(MFCreateAttributes(&aud_enum_attrs, 1)) &&
-        SUCCEEDED(aud_enum_attrs->SetGUID(
+    // The default device: the first enumerated one can be a virtual one that records silence.
+    ComPtr<IMFAttributes> aud_attrs;
+    if (SUCCEEDED(MFCreateAttributes(&aud_attrs, 2)) &&
+        SUCCEEDED(aud_attrs->SetGUID(
             MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-            MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_GUID))) {
-      IMFActivate** devices = nullptr;
-      UINT32 count = 0;
-      const bool enum_ok = SUCCEEDED(
-          MFEnumDeviceSources(aud_enum_attrs.Get(), &devices, &count));
-      if (enum_ok) {
-        DebugLog("CreateCaptureEngine: audio enumeration found " +
-                 std::to_string(count) + " device(s)");
-      } else {
-        DebugLog("CreateCaptureEngine: audio MFEnumDeviceSources failed");
-      }
-      if (enum_ok && count > 0) {
-        // Log the friendly name of the first (selected) audio device.
-        WCHAR* audio_name = nullptr;
-        UINT32 audio_name_len = 0;
-        if (SUCCEEDED(devices[0]->GetAllocatedString(
-                MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
-                &audio_name, &audio_name_len)) && audio_name) {
-          DebugLog("CreateCaptureEngine: selecting audio device[0]=" +
-                   WstrToUtf8(audio_name));
-          CoTaskMemFree(audio_name);
-        }
-
-        LPWSTR ep_id = nullptr;
-        UINT32  ep_id_size = 0;
-        if (SUCCEEDED(devices[0]->GetAllocatedString(
-                MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_ENDPOINT_ID,
-                &ep_id, &ep_id_size))) {
-          ComPtr<IMFAttributes> aud_src_attrs;
-          if (SUCCEEDED(MFCreateAttributes(&aud_src_attrs, 2)) &&
-              SUCCEEDED(aud_src_attrs->SetGUID(
-                  MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-                  MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_GUID)) &&
-              SUCCEEDED(aud_src_attrs->SetString(
-                  MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_ENDPOINT_ID,
-                  ep_id))) {
-            HRESULT aud_hr =
-                MFCreateDeviceSource(aud_src_attrs.Get(), &audio_source);
-            if (FAILED(aud_hr)) {
-              DebugLog("CreateCaptureEngine: MFCreateDeviceSource audio failed " +
-                       HrToString(aud_hr));
-            }
-          }
-          CoTaskMemFree(ep_id);
-        }
-        for (UINT32 i = 0; i < count; ++i) devices[i]->Release();
-        CoTaskMemFree(devices);
+            MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_GUID)) &&
+        SUCCEEDED(aud_attrs->SetUINT32(
+            MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_ROLE, eMultimedia))) {
+      HRESULT aud_hr = MFCreateDeviceSource(aud_attrs.Get(), &audio_source);
+      if (FAILED(aud_hr)) {
+        DebugLog("CreateCaptureEngine: MFCreateDeviceSource audio failed " + HrToString(aud_hr));
       }
     }
     if (audio_source) {
