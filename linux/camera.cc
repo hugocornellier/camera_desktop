@@ -2,6 +2,7 @@
 #include "capture_formats.h"
 #include "photo_handler.h"
 #include "pixel_utils.h"
+#include "square_overlay.h"
 
 #include <gio/gio.h>
 #include <gst/video/video.h>
@@ -158,6 +159,35 @@ void Camera::Initialize(FlMethodCall* method_call) {
       if (v != nullptr && fl_value_get_type(v) == FL_VALUE_TYPE_BOOL) {
         mirrored_.store(fl_value_get_bool(v));
       }
+    }
+
+    // CameraDesktopSettings.squareSize and squareOverlay.
+    square_ = square_crop::Config();
+    const char* square_error = nullptr;
+    if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+      FlValue* v = fl_value_lookup_string(args, "squareSize");
+      if (v != nullptr && fl_value_get_type(v) == FL_VALUE_TYPE_INT) {
+        const int64_t size = fl_value_get_int(v);
+        if (square_crop::IsValidSize(size)) {
+          square_.size = static_cast<int>(size);
+        } else {
+          square_error = "squareSize must be positive and even";
+        }
+      }
+      v = fl_value_lookup_string(args, "squareOverlay");
+      if (square_.size > 0 && v != nullptr &&
+          fl_value_get_type(v) == FL_VALUE_TYPE_UINT8_LIST) {
+        square_.overlay = DecodeSquareOverlay(
+            fl_value_get_uint8_list(v), fl_value_get_length(v), square_.size);
+        if (!square_.overlay) square_error = "squareOverlay is not a picture";
+      }
+    }
+    if (square_error != nullptr) {
+      g_info("[camera_desktop] Camera %d: %s", camera_id_, square_error);
+      g_autoptr(FlValue) details = fl_value_new_null();
+      fl_method_call_respond_error(method_call, "invalid_args", square_error,
+                                   details, nullptr);
+      return;
     }
 
     // CameraDesktopSettings.captureFormat: exactly this format, or fail.
@@ -866,6 +896,7 @@ void Camera::TakePicture(FlMethodCall* method_call) {
   struct TakePictureData {
     GstElement* appsink;   // holds a gst_object_ref
     std::string output_path;
+    square_crop::Config square;
     std::string error_message;
     bool success;
     FlMethodCall* method_call;  // holds a g_object_ref
@@ -874,6 +905,7 @@ void Camera::TakePicture(FlMethodCall* method_call) {
   auto* d = new TakePictureData();
   d->appsink = GST_ELEMENT(gst_object_ref(appsink_));
   d->output_path = tmp_path;
+  d->square = square_;
   d->success = false;
   d->method_call = FL_METHOD_CALL(g_object_ref(method_call));
   g_free(tmp_path);
@@ -886,7 +918,8 @@ void Camera::TakePicture(FlMethodCall* method_call) {
          GCancellable* /*cancel*/) {
         auto* d = static_cast<TakePictureData*>(task_data);
         GError* err = nullptr;
-        d->success = PhotoHandler::TakePicture(d->appsink, d->output_path, &err);
+        d->success = PhotoHandler::TakePicture(d->appsink, d->output_path,
+                                               d->square, &err);
         gst_object_unref(d->appsink);
         d->appsink = nullptr;
         if (!d->success && err) {
@@ -940,7 +973,7 @@ void Camera::StartVideoRecording(FlMethodCall* method_call) {
                                                 std::lround(run_fps_))),
                                 config_.target_bitrate,
                                 config_.audio_bitrate,
-                                config_.enable_audio, &error)) {
+                                config_.enable_audio, square_, &error)) {
       g_info("[camera_desktop] Camera %d: RecordHandler::Setup failed: %s",
              camera_id_, error ? error->message : "unknown error");
       g_autoptr(FlValue) details = fl_value_new_null();

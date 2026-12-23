@@ -16,6 +16,7 @@
 #include "frame_rate_hold.h"
 #include "pixel_utils.h"
 #include "record_handler.h"
+#include "square_crop.h"
 
 enum class CameraBackend {
   kV4L2,       // Traditional /dev/video* + v4l2src
@@ -78,7 +79,8 @@ class Camera {
   // stream's format (see pixel_utils::SelectStreamFormat), and
   // `fixedFrameRate` asks the camera to hold its frame rate in dim light
   // (see HoldFrameRate). `captureFormat` (CameraDesktopSettings.captureFormat)
-  // captures in exactly that format instead of the preset's.
+  // captures in exactly that format instead of the preset's. `squareSize` and
+  // `squareOverlay` make pictures and recordings square.
   void Initialize(FlMethodCall* method_call);
 
   // Captures a still image and saves it to a temporary JPEG file.
@@ -190,6 +192,9 @@ class Camera {
   // method a (re)built pipeline starts with.
   std::atomic<bool> mirrored_{true};
   frame_rate_hold::HoldResult frame_rate_hold_;
+  // CameraDesktopSettings.squareSize and squareOverlay, set by Initialize;
+  // main thread only.
+  square_crop::Config square_;
 
   // FFI image stream shared buffer.
   // NOTE: The |ready| field acts as a release/acquire flag between the
