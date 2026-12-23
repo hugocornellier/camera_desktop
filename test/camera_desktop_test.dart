@@ -786,6 +786,67 @@ void main() {
       expect((await open())['mirror'], isFalse);
     });
 
+    test('squareSize and squareOverlay are sent only when set', () async {
+      const camera = CameraDescription(
+        name: 'Test Camera (abc)',
+        lensDirection: CameraLensDirection.external,
+        sensorOrientation: 0,
+      );
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (MethodCall call) async {
+            log.add(call);
+            return switch (call.method) {
+              'create' => {'cameraId': 1, 'textureId': 1},
+              'initialize' => {'previewWidth': 2.0, 'previewHeight': 2.0},
+              _ => null,
+            };
+          });
+      addTearDown(() => plugin.setCameraSettings(camera, null));
+
+      Future<Map<Object?, Object?>> open() async {
+        final id = await plugin.createCamera(camera, ResolutionPreset.high);
+        await plugin.initializeCamera(id);
+        await plugin.dispose(id);
+        return log.lastWhere((call) => call.method == 'initialize').arguments
+            as Map<Object?, Object?>;
+      }
+
+      expect((await open()).containsKey('squareSize'), isFalse);
+
+      plugin.setCameraSettings(
+        camera,
+        const CameraDesktopSettings(squareSize: 480),
+      );
+      final args = await open();
+      expect(args['squareSize'], 480);
+      expect(args.containsKey('squareOverlay'), isFalse);
+
+      plugin.setCameraSettings(
+        camera,
+        CameraDesktopSettings(
+          squareSize: 480,
+          squareOverlay: Uint8List.fromList([1, 2]),
+        ),
+      );
+      expect((await open())['squareOverlay'], [1, 2]);
+    });
+
+    test('squareOverlay needs squareSize', () {
+      expect(
+        () => CameraDesktopSettings(squareOverlay: Uint8List(1)),
+        throwsAssertionError,
+      );
+    });
+
+    test('squareSize must be positive and even', () {
+      for (final size in [0, -2, 481]) {
+        expect(
+          () => CameraDesktopSettings(squareSize: size),
+          throwsAssertionError,
+        );
+      }
+    });
+
     test('CameraDesktopSettings compares by value', () {
       const a = CameraDesktopSettings(fixedFrameRate: true);
       expect(a, const CameraDesktopSettings(fixedFrameRate: true));
@@ -811,6 +872,21 @@ void main() {
       expect(b, isNot(const CameraDesktopSettings()));
       expect(const CameraDesktopSettings().mirror, isTrue);
       expect(b.toString(), contains('mirror: false'));
+
+      const c = CameraDesktopSettings(squareSize: 480);
+      expect(c, const CameraDesktopSettings(squareSize: 480));
+      expect(c.hashCode, const CameraDesktopSettings(squareSize: 480).hashCode);
+      expect(c, isNot(const CameraDesktopSettings()));
+      expect(c.toString(), contains('squareSize: 480'));
+
+      CameraDesktopSettings overlay(int byte) => CameraDesktopSettings(
+        squareSize: 480,
+        squareOverlay: Uint8List.fromList([byte]),
+      );
+      expect(overlay(1), overlay(1));
+      expect(overlay(1).hashCode, overlay(1).hashCode);
+      expect(overlay(1), isNot(overlay(2)));
+      expect(overlay(1), isNot(c));
     });
 
     test('a full range camera\'s fallback frames are 420f; other range '
