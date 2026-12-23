@@ -1224,3 +1224,122 @@ class MirrorTests: XCTestCase {
     XCTAssertEqual(device.activeVideoMinFrameDuration, CMTime(value: 1, timescale: 15))
   }
 }
+
+/// `CameraDesktopSettings.squareSize`, on made-up camera frames.
+class SquareCropTests: XCTestCase {
+
+  /// A 1280x720 frame: a green center square with a red band along its top,
+  /// between blue sides.
+  func makeFrame(_ format: OSType) throws -> CVPixelBuffer {
+    let bounds = CGRect(x: 0, y: 0, width: 1280, height: 720)
+    func fill(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ rect: CGRect) -> CIImage {
+      CIImage(color: CIColor(red: r, green: g, blue: b)).cropped(to: rect)
+    }
+    let image = fill(1, 0, 0, CGRect(x: 280, y: 600, width: 720, height: 120))
+      .composited(over: fill(0, 1, 0, CGRect(x: 280, y: 0, width: 720, height: 720)))
+      .composited(over: fill(0, 0, 1, bounds))
+    var created: CVPixelBuffer?
+    CVPixelBufferCreate(
+      nil, 1280, 720, format,
+      [kCVPixelBufferIOSurfacePropertiesKey: [String: Any]()] as CFDictionary, &created)
+    let frame = try XCTUnwrap(created)
+    CVBufferSetAttachment(
+      frame, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+    CVBufferSetAttachment(
+      frame, kCVImageBufferCleanApertureKey,
+      [kCVImageBufferCleanApertureWidthKey: 1280, kCVImageBufferCleanApertureHeightKey: 720]
+        as CFDictionary, .shouldPropagate)
+    CIContext(options: [.workingColorSpace: NSNull()])
+      .render(image, to: frame, bounds: bounds, colorSpace: nil)
+    return frame
+  }
+
+  /// The strongest channel at a point, y from the top.
+  func color(_ buffer: CVPixelBuffer, _ x: Int, _ y: Int) -> String {
+    CVPixelBufferLockBaseAddress(buffer, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+    let pixel = CVPixelBufferGetBaseAddress(buffer)!
+      .advanced(by: y * CVPixelBufferGetBytesPerRow(buffer) + x * 4)
+      .assumingMemoryBound(to: UInt8.self)
+    let channels = [("blue", pixel[0]), ("green", pixel[1]), ("red", pixel[2])]
+    return channels.max { $0.1 < $1.1 }!.0
+  }
+
+  func testKeepsOnlyTheCenterSquare() throws {
+    let crop = try XCTUnwrap(SquareCrop(size: 480))
+    for format in [
+      kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+      kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    ] {
+      let square: CVPixelBuffer = try XCTUnwrap(crop.crop(makeFrame(format)))
+      XCTAssertEqual(CVPixelBufferGetWidth(square), 480)
+      XCTAssertEqual(CVPixelBufferGetHeight(square), 480)
+      XCTAssertEqual(color(square, 240, 20), "red", "the right way up")
+      for x in [2, 240, 477] {
+        XCTAssertEqual(color(square, x, 300), "green", "x=\(x): no blue sides")
+      }
+    }
+  }
+
+  /// Blue over the top quarter, transparent below, at half the capture's size.
+  func testDrawsTheOverlayOnTheSquare() throws {
+    let canvas = try XCTUnwrap(CGContext(
+      data: nil, width: 240, height: 240, bitsPerComponent: 8, bytesPerRow: 0,
+      space: CGColorSpaceCreateDeviceRGB(),
+      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    canvas.setFillColor(red: 0, green: 0, blue: 1, alpha: 1)
+    canvas.fill(CGRect(x: 0, y: 180, width: 240, height: 60))
+    let png = try XCTUnwrap(NSBitmapImageRep(cgImage: XCTUnwrap(canvas.makeImage()))
+      .representation(using: .png, properties: [:]))
+
+    let crop = try XCTUnwrap(SquareCrop(size: 480, overlay: png))
+    let square: CVPixelBuffer = try XCTUnwrap(crop.crop(makeFrame(kCVPixelFormatType_32BGRA)))
+    XCTAssertEqual(color(square, 240, 20), "blue", "covers the frame's red band")
+    XCTAssertEqual(color(square, 240, 110), "blue")
+    XCTAssertEqual(color(square, 240, 130), "green", "transparent below")
+  }
+
+  func testRejectsAnOverlayThatIsNotAPicture() {
+    XCTAssertNil(SquareCrop(size: 480, overlay: Data([1, 2, 3])))
+  }
+
+  func testRejectsSizesThatCannotBeRecorded() {
+    for size in [0, -2, 481] { XCTAssertNil(SquareCrop(size: size), "\(size)") }
+  }
+
+  func testRecordsASquareVideo() throws {
+    let crop = try XCTUnwrap(SquareCrop(size: 480))
+    let recorder = RecordHandler()
+    _ = try recorder.startRecording(
+      width: crop.size, height: crop.size, targetFps: 30, targetBitrate: 0, enableAudio: false)
+    let frame = try makeFrame(kCVPixelFormatType_32BGRA)
+    var format: CMVideoFormatDescription?
+    CMVideoFormatDescriptionCreateForImageBuffer(
+      allocator: nil, imageBuffer: frame, formatDescriptionOut: &format)
+    for i in 0..<15 {
+      var timing = CMSampleTimingInfo(
+        duration: CMTime(value: 1, timescale: 30),
+        presentationTimeStamp: CMTime(value: CMTimeValue(100 + i), timescale: 30),
+        decodeTimeStamp: .invalid)
+      var sample: CMSampleBuffer?
+      CMSampleBufferCreateReadyWithImageBuffer(
+        allocator: nil, imageBuffer: frame, formatDescription: try XCTUnwrap(format),
+        sampleTiming: &timing, sampleBufferOut: &sample)
+      let square: CMSampleBuffer = try XCTUnwrap(crop.crop(try XCTUnwrap(sample)))
+      XCTAssertEqual(CMSampleBufferGetPresentationTimeStamp(square), timing.presentationTimeStamp)
+      recorder.appendVideoBuffer(square)
+      usleep(10_000)
+    }
+    let stopped = expectation(description: "stopped")
+    var path: String?
+    recorder.stopRecording {
+      path = $0
+      stopped.fulfill()
+    }
+    wait(for: [stopped], timeout: 10)
+    let url = URL(fileURLWithPath: try XCTUnwrap(path))
+    defer { try? FileManager.default.removeItem(at: url) }
+    let track = try XCTUnwrap(AVURLAsset(url: url).tracks(withMediaType: .video).first)
+    XCTAssertEqual(track.naturalSize, CGSize(width: 480, height: 480))
+  }
+}
