@@ -1,3 +1,9 @@
+## 3.0.1 (unreleased)
+
+### Fixes
+
+* macOS and Windows: recordings use the system's default microphone instead of the first one listed. The first can be a virtual device, which recorded a silent audio track. Linux already lets the system choose (`autoaudiosrc`), so it is unchanged.
+
 ## 3.0.0
 
 ### Breaking changes
