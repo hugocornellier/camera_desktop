@@ -424,7 +424,7 @@ final caps = await plugin.getPlatformCapabilities();
 
 ## Limitations
 
-Not supported on desktop. These calls do nothing or throw a `CameraException`:
+Not supported on desktop. These calls do nothing or throw:
 
 - Flash and torch
 - Exposure and focus points
@@ -432,3 +432,5 @@ Not supported on desktop. These calls do nothing or throw a `CameraException`:
 - Device orientation changes
 - Pausing and resuming a recording
 - Switching cameras during a recording
+- Video stabilization and zero shutter lag
+- Photo quality and format (photos are always JPEG)
