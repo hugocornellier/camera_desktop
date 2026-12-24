@@ -3,6 +3,11 @@
 ### Features
 
 * Choose the microphone that records, on macOS, Linux and Windows. `CameraDesktopPlugin.availableMicrophones()` lists the microphones (`CameraDesktopMicrophone`: `id`, `name` and `isDefault`), and `CameraDesktopSettings(microphoneId: ...)` records with exactly the one chosen. When it isn't there, initializing fails with `microphone_unavailable`, and so does starting a recording when it was unplugged since; it is never replaced by another. When it is unplugged during a recording, `onCameraError` reports it and the video goes on without sound (on Windows, the camera stops and the recording ends there). Without a `microphoneId`, recordings use the system's default microphone, as before.
+* The example app has a microphone menu in its settings, and shows camera errors.
+
+### Documentation
+
+* The README is about 40% shorter and in simpler sentences.
 
 ### Fixes
 

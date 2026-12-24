@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:camera/camera.dart';
+import 'package:camera_desktop/camera_desktop.dart';
+import 'package:camera_platform_interface/camera_platform_interface.dart';
 // material.dart is deprecated from Flutter 3.50 (package:material_ui replaces it).
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
@@ -87,8 +89,14 @@ class _CameraExamplePageState extends State<CameraExamplePage> {
   int _videoBitrate = 5000000;
   int _audioBitrate = 128000;
   bool _enableAudio = true;
+  // The microphones the settings list, and the one to record with (null for
+  // the system's default).
+  List<CameraDesktopMicrophone> _microphones = [];
+  CameraDesktopMicrophone? _microphone;
   bool _showSettings = false;
   bool _isReinitializing = false;
+
+  StreamSubscription<CameraErrorEvent>? _cameraErrors;
 
   final RecentMediaStore _mediaStore = RecentMediaStore();
 
@@ -113,9 +121,36 @@ class _CameraExamplePageState extends State<CameraExamplePage> {
     }
   }
 
+  /// Lists the microphones again, for those plugged in or out meanwhile.
+  Future<void> _loadMicrophones() async {
+    final platform = CameraPlatform.instance;
+    if (platform is! CameraDesktopPlugin) return;
+    try {
+      final microphones = await platform.availableMicrophones();
+      if (mounted) setState(() => _microphones = microphones);
+    } on CameraException catch (e) {
+      _showMessage('Listing microphones failed: ${e.description}');
+    }
+  }
+
+  void _showMessage(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(message)));
+  }
+
   Future<void> _createAndInitController() async {
+    final camera = _cameras[_selectedCameraIndex];
+    final platform = CameraPlatform.instance;
+    if (platform is CameraDesktopPlugin) {
+      platform.setCameraSettings(
+        camera,
+        CameraDesktopSettings(microphoneId: _microphone?.id),
+      );
+    }
     final controller = CameraController(
-      _cameras[_selectedCameraIndex],
+      camera,
       _resolutionPreset,
       enableAudio: _enableAudio,
       fps: _fps,
@@ -125,6 +160,11 @@ class _CameraExamplePageState extends State<CameraExamplePage> {
 
     await controller.initialize();
     if (!mounted) return;
+
+    // For example when the chosen microphone is unplugged while it records.
+    _cameraErrors = platform
+        .onCameraError(controller.cameraId)
+        .listen((e) => _showMessage('Camera error: ${e.description}'));
 
     setState(() {
       _controller = controller;
@@ -142,6 +182,7 @@ class _CameraExamplePageState extends State<CameraExamplePage> {
       _isInitialized = false;
     });
 
+    await _cameraErrors?.cancel();
     await _controller?.dispose();
     _controller = null;
 
@@ -254,6 +295,7 @@ class _CameraExamplePageState extends State<CameraExamplePage> {
   @override
   void dispose() {
     _recordingTimer?.cancel();
+    _cameraErrors?.cancel();
     _controller?.dispose();
     _mediaStore.dispose();
     super.dispose();
@@ -272,7 +314,10 @@ class _CameraExamplePageState extends State<CameraExamplePage> {
             tooltip: 'Settings',
             onPressed: _isRecording
                 ? null
-                : () => setState(() => _showSettings = !_showSettings),
+                : () {
+                    setState(() => _showSettings = !_showSettings);
+                    if (_showSettings) _loadMicrophones();
+                  },
           ),
           IconButton(
             icon: Badge(
@@ -295,7 +340,8 @@ class _CameraExamplePageState extends State<CameraExamplePage> {
       body: Column(
         children: [
           Expanded(child: _buildPreview()),
-          if (_showSettings && _isInitialized) _buildSettingsPanel(),
+          // Also after an error, to choose something else.
+          if (_showSettings && _cameras.isNotEmpty) _buildSettingsPanel(),
           if (_isInitialized) _buildControlBar(),
           if (_mediaStore.isNotEmpty || _pendingVideos.isNotEmpty)
             _buildThumbnailStrip(),
@@ -468,6 +514,34 @@ class _CameraExamplePageState extends State<CameraExamplePage> {
               _reinitCamera();
             },
           ),
+          if (_enableAudio)
+            _buildDropdownSetting<String?>(
+              label: 'Microphone',
+              value: _microphone?.id,
+              items: [
+                const DropdownMenuItem(child: Text('System default')),
+                for (final m in _microphones)
+                  DropdownMenuItem(
+                    value: m.id,
+                    child: Text(m.isDefault ? '${m.name} (default)' : m.name),
+                  ),
+                if (_microphone case final chosen?
+                    when !_microphones.any((m) => m.id == chosen.id))
+                  DropdownMenuItem(
+                    value: chosen.id,
+                    child: Text('${chosen.name} (not connected)'),
+                  ),
+              ],
+              onChanged: (id) {
+                if (id == _microphone?.id) return;
+                setState(() {
+                  _microphone = id == null
+                      ? null
+                      : _microphones.firstWhere((m) => m.id == id);
+                });
+                _reinitCamera();
+              },
+            ),
         ],
       ),
     );

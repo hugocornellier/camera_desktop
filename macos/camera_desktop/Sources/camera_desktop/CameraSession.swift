@@ -443,7 +443,15 @@ class CameraSession: NSObject {
     }
 
     @objc private func sessionRuntimeError(_ notification: Notification) {
-        let error = notification.userInfo?[AVCaptureSessionErrorKey] as? Error
+        let error = notification.userInfo?[AVCaptureSessionErrorKey] as? NSError
+        // The chosen microphone, unplugged: `microphoneWasDisconnected` reports
+        // it, and the session goes on.
+        if let microphone = microphone, error?.domain == AVFoundationErrorDomain,
+           error?.code == AVError.Code.deviceWasDisconnected.rawValue,
+           (error?.userInfo[AVErrorDeviceKey] as? AVCaptureDevice)?.uniqueID
+               == microphone.uniqueID {
+            return
+        }
         sendError(error?.localizedDescription ?? "Unknown runtime error")
     }
 
