@@ -7,17 +7,17 @@
 ### Fixes
 
 * macOS: errors of a running camera (a capture session error or interruption) now reach `onCameraError`. They were sent without the description the Dart side reads, so they were lost.
-* Windows: opening a camera could now and then (up to 1 in 100 times in a stress test) give no frames, or a `startVideoRecording` that never returned. Since 3.0.0, a needless call before adding the mirror effect made Media Foundation drop the start of the preview or the recording. Without it, 3 of 10,000 openings in the same test still stalled.
 
 ### Tests
 
 * A microphone integration test on Linux CI, with PulseAudio and with PipeWire: two virtual microphones, each with its own tone, recorded with each chosen and with none, whichever is the default, and the tone found in each recording; and the chosen one unplugged before and during a recording. On Windows CI, which has no microphone, the list, an unknown microphone and none chosen. XCTests on macOS for the list, an unknown microphone, and a recording whose sound ends early.
 
-## 3.0.1 (unreleased)
+## 3.0.1
 
 ### Fixes
 
-* macOS and Windows: recordings use the system's default microphone instead of the first one listed. The first can be a virtual device, which recorded a silent audio track. Linux already lets the system choose (`autoaudiosrc`), so it is unchanged.
+* macOS and Windows: recordings use the system's default microphone instead of the first one listed (#38, thanks @azamat7g). The first can be a virtual device, which recorded a silent audio track. Linux already lets the system choose (`autoaudiosrc`), so it is unchanged.
+* Windows: opening a camera could now and then (up to 1 in 100 times in a stress test) give no frames, or a `startVideoRecording` that never returned. Since 3.0.0, a needless call before adding the mirror effect made Media Foundation drop the start of the preview or the recording. Without it, 3 of 10,000 openings in the same test still stalled.
 
 ## 3.0.0
 
