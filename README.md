@@ -29,11 +29,12 @@ Add `camera_desktop` alongside `camera` in your `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  camera: ^0.11.0
+  camera: ^0.12.0
   camera_desktop: ^3.0.1
 ```
 
-That's it. All three desktop platforms are covered, no additional packages needed.
+One package covers all three platforms. Needs Flutter 3.41+ (Dart 3.11+) and
+macOS 10.15+. Then do the [platform setup](#platform-specific-setup).
 
 ## Usage
 
@@ -55,11 +56,20 @@ final file = await controller.takePicture();
 // Record
 await controller.startVideoRecording();
 final video = await controller.stopVideoRecording();
+
+// Release the camera
+await controller.dispose();
 ```
+
+- **Files** are `.jpg` and `.mp4` in the system's temp folder. Move the ones you
+  keep.
+- **Sound** is recorded by default. Pass `enableAudio: false` for none.
+- **Camera names** look like `FaceTime HD Camera (device id)`. Show users the
+  part before the last ` (`.
 
 ### Advanced Settings
 
-`CameraController` (camera 0.11.x+) takes optional `fps`, `videoBitrate` and
+`CameraController` takes optional `fps`, `videoBitrate` and
 `audioBitrate`:
 
 ```dart
@@ -211,22 +221,51 @@ plugin.setCameraSettings(
 - **Save the `id`, show the `name`.** Ids are stable; names can repeat.
 - **Linux with ALSA alone:** no microphone is marked as the default.
 
+### Errors
+
+Failed calls throw a `CameraException`. Check its `code`:
+
+| Code | Meaning |
+|------|---------|
+| `permission_denied` | The user refused the camera (macOS). |
+| `no_camera`, `camera_not_found` | The camera is gone (macOS; Linux and Windows). |
+| `initialization_failed`, `initialization_timeout`, `input_failed`, `output_failed` | The camera could not start. It may be in use. |
+| `capture_format_unavailable`, `capture_format_unsupported`, `capture_format_failed` | See [Capture formats](#capture-formats). |
+| `microphone_unavailable` | See [Microphones](#microphones). |
+| `not_running`, `no_frame`, `capture_failed` | No photo could be taken. |
+| `recording_failed`, `recording_setup_failed`, `recording_start_failed`, `recording_stop_failed` | The recording failed. On Linux, often a missing [package](#linux). |
+
+Errors while the camera runs arrive here:
+
+```dart
+CameraPlatform.instance.onCameraError(controller.cameraId).listen((error) {
+  print(error.description);
+});
+```
+
 ## Platform-Specific Setup
 
 ### Linux
 
-Install GStreamer development libraries:
+Install GStreamer, to build and to run your app:
 
 ```bash
 # Ubuntu/Debian
-sudo apt install libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-good
+sudo apt install libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+  gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly
 
 # Fedora
-sudo dnf install gstreamer1-devel gstreamer1-plugins-base-devel gstreamer1-plugins-good
+sudo dnf install gstreamer1-devel gstreamer1-plugins-base-devel \
+  gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-openh264
 
 # Arch
-sudo pacman -S gstreamer gst-plugins-base gst-plugins-good
+sudo pacman -S gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly
 ```
+
+- **Your users need the plugins too** (not the `-dev` and `-devel` packages).
+- **Recording** needs the last two on each line: an H.264 encoder and
+  `h264parse`. Preview, photos and streaming work without them.
+- **Flatpak:** cameras come through PipeWire and its permission prompt.
 
 ### macOS
 
@@ -248,9 +287,14 @@ For sandboxed apps, add to your entitlements:
 <true/>
 ```
 
+- The camera prompt appears at `initialize()`.
+- **Permission refused without a prompt?** Started from a terminal or IDE, the
+  app can be judged by that program's permission. Start it with `open` instead.
+
 ### Windows
 
-No additional setup required.
+Nothing to install. If Windows blocks microphone access, `initialize()` fails
+unless `enableAudio` is false.
 
 ## Features
 
@@ -353,6 +397,21 @@ plugin.setCameraSettings(
 
 `image.format.raw` is then `875704422` (`'420f'`). The layout is the same.
 
+### Streaming while recording
+
+`startVideoRecording(onAvailable: ...)` throws on desktop. Listen to the frames
+yourself instead, before or during the recording:
+
+```dart
+final frames = CameraPlatform.instance
+    .onStreamedFrameAvailable(controller.cameraId)
+    .listen((frame) { /* same planes and format as above */ });
+await controller.startVideoRecording();
+// ...
+final video = await controller.stopVideoRecording();
+await frames.cancel();
+```
+
 ## Platform Capabilities
 
 Check at runtime which controls to show:
@@ -372,3 +431,4 @@ Not supported on desktop. These calls do nothing or throw a `CameraException`:
 - Zoom beyond 1.0x
 - Device orientation changes
 - Pausing and resuming a recording
+- Switching cameras during a recording

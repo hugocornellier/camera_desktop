@@ -108,6 +108,7 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
             "supportsMirrorControl": true,
             "supportsVideoFpsControl": true,
             "supportsVideoBitrateControl": true,
+            "supportsAudioBitrateControl": true,
         ])
     }
 

@@ -98,6 +98,8 @@ static void handle_get_platform_capabilities(FlMethodCall* method_call) {
                            fl_value_new_bool(true));
   fl_value_set_string_take(result, "supportsVideoBitrateControl",
                            fl_value_new_bool(true));
+  fl_value_set_string_take(result, "supportsAudioBitrateControl",
+                           fl_value_new_bool(true));
   fl_method_call_respond_success(method_call, result, nullptr);
 }
 

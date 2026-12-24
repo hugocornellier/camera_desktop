@@ -7,10 +7,11 @@
 
 ### Documentation
 
-* The README is about 40% shorter and in simpler sentences.
+* The README is shorter and in simpler sentences. It now also covers errors, streaming while recording, where files are saved, and the Linux packages that recording needs (the install commands lacked them).
 
 ### Fixes
 
+* `getPlatformCapabilities()` now returns `supportsAudioBitrateControl`, as the README said. `audioBitrate` already worked on every platform.
 * macOS: errors of a running camera (a capture session error or interruption) now reach `onCameraError`. They were sent without the description the Dart side reads, so they were lost.
 
 ### Tests

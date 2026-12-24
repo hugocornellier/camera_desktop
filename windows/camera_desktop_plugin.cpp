@@ -290,6 +290,8 @@ void CameraDesktopPlugin::HandleGetPlatformCapabilities(
        flutter::EncodableValue(true)},
       {flutter::EncodableValue("supportsVideoBitrateControl"),
        flutter::EncodableValue(true)},
+      {flutter::EncodableValue("supportsAudioBitrateControl"),
+       flutter::EncodableValue(true)},
   }));
 }
 
