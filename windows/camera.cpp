@@ -2,6 +2,7 @@
 
 #include <comdef.h>
 #include <flutter/standard_method_codec.h>
+#include <mferror.h>
 #include <mfobjects.h>
 #include <mmdeviceapi.h>
 #include <objbase.h>
@@ -15,6 +16,7 @@
 #include "fake_camera_source.h"
 #include "frame_rate_selection.h"
 #include "logging.h"
+#include "microphones.h"
 #include "photo_handler.h"
 #include "pixel_utils.h"
 
@@ -285,6 +287,20 @@ int Camera::InitElapsedMs() const {
 
 HRESULT Camera::CreateCaptureEngine() {
   create_start_ = std::chrono::steady_clock::now();
+
+  // CameraDesktopSettings.microphoneId: exactly this microphone, or fail.
+  auto microphone_unavailable = [this](HRESULT hr) {
+    init_error_code_ = "microphone_unavailable";
+    init_error_message_ =
+        "Could not open the microphone " + WstrToUtf8(microphone_id_);
+    DebugLog("CreateCaptureEngine: " + init_error_message_ + " " +
+             HrToString(hr));
+    return hr;
+  };
+  if (!microphone_id_.empty() && !microphones::IsAvailable(microphone_id_)) {
+    return microphone_unavailable(MF_E_NOT_FOUND);
+  }
+
   // Create the engine class factory.
   ComPtr<IMFCaptureEngineClassFactory> factory;
   HRESULT hr = CoCreateInstance(CLSID_MFCaptureEngineClassFactory, nullptr,
@@ -380,17 +396,24 @@ HRESULT Camera::CreateCaptureEngine() {
   // first frame.
   HoldFrameRate(video_source.Get());
 
-  // Audio device source, best-effort (non-fatal).
+  // Audio device source, best-effort (non-fatal) unless one was chosen.
   ComPtr<IMFMediaSource> audio_source;
   if (config_.enable_audio) {
     // The default device: the first enumerated one can be a virtual one that records silence.
+    // The endpoint ID and role attributes must not be combined.
     ComPtr<IMFAttributes> aud_attrs;
     if (SUCCEEDED(MFCreateAttributes(&aud_attrs, 2)) &&
         SUCCEEDED(aud_attrs->SetGUID(
             MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
             MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_GUID)) &&
-        SUCCEEDED(aud_attrs->SetUINT32(
-            MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_ROLE, eMultimedia))) {
+        SUCCEEDED(
+            microphone_id_.empty()
+                ? aud_attrs->SetUINT32(
+                      MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_ROLE,
+                      eMultimedia)
+                : aud_attrs->SetString(
+                      MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_ENDPOINT_ID,
+                      microphone_id_.c_str()))) {
       HRESULT aud_hr = MFCreateDeviceSource(aud_attrs.Get(), &audio_source);
       if (FAILED(aud_hr)) {
         DebugLog("CreateCaptureEngine: MFCreateDeviceSource audio failed " + HrToString(aud_hr));
@@ -398,6 +421,9 @@ HRESULT Camera::CreateCaptureEngine() {
     }
     if (audio_source) {
       DebugLog("CreateCaptureEngine: audio source acquired successfully");
+    } else if (!microphone_id_.empty()) {
+      video_source->Shutdown();
+      return microphone_unavailable(MF_E_NOT_FOUND);
     } else {
       DebugLog("CreateCaptureEngine: audio source unavailable, continuing without audio");
     }
@@ -760,7 +786,8 @@ bool Camera::SetMirror(bool mirrored) {
 void Camera::Initialize(
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result,
     pixel_utils::StreamFormat stream_format, bool fixed_frame_rate,
-    const capture_format::Request* format_request, bool mirror) {
+    const capture_format::Request* format_request, bool mirror,
+    const std::wstring& microphone_id) {
   {
     std::lock_guard<std::mutex> lk(state_mutex_);
     if (state_ != CameraState::kCreated) {
@@ -771,6 +798,7 @@ void Camera::Initialize(
   }
   has_capture_request_ = format_request != nullptr;
   if (format_request) capture_request_ = *format_request;
+  microphone_id_ = config_.enable_audio ? microphone_id : std::wstring();
   init_error_code_.clear();
   init_error_message_.clear();
   stream_format_.store(stream_format);
@@ -790,7 +818,12 @@ void Camera::Initialize(
 
     HRESULT hr = self->CreateCaptureEngine();
     if (FAILED(hr)) {
-      self->CompleteInit(false, "Failed to create capture engine");
+      if (!self->init_error_code_.empty()) {
+        self->CompleteInit(false, self->init_error_message_, 0, 0,
+                           self->init_error_code_);
+      } else {
+        self->CompleteInit(false, "Failed to create capture engine");
+      }
       CoUninitialize();
       return;
     }
@@ -1280,6 +1313,13 @@ void Camera::StartVideoRecording(
     return;
   }
 
+  // Unplugged since initialize: fail instead of recording without sound.
+  if (!microphone_id_.empty() && !microphones::IsAvailable(microphone_id_)) {
+    result->Error("microphone_unavailable",
+                  "The microphone " + WstrToUtf8(microphone_id_) + " is gone");
+    return;
+  }
+
   // Generate temp path.
   WCHAR temp_dir[MAX_PATH];
   GetTempPathW(MAX_PATH, temp_dir);
@@ -1303,7 +1343,7 @@ void Camera::StartVideoRecording(
   HRESULT hr = record_handler_->InitRecordSink(
       capture_engine_.Get(), base_capture_media_type_.Get(),
       current_record_path_, config_.enable_audio, effective_fps,
-      active_record_bitrate_, config_.audio_bitrate);
+      active_record_bitrate_, config_.audio_bitrate, !microphone_id_.empty());
   if (FAILED(hr)) {
     record_handler_.reset();
     result->Error("recording_failed",

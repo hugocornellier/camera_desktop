@@ -216,6 +216,40 @@ final active = plugin.activeCaptureFormat(cameraId); // controller.cameraId
   Image stream frames are still BGRA or `yuv420` (with `yuv420Range`), whatever
   the camera captures in.
 
+#### Microphones
+
+Recordings use the system's default microphone. To choose one yourself, list
+the microphones and pass an `id` before the camera is initialized (this also
+works with `CameraController`):
+
+```dart
+final plugin = CameraPlatform.instance as CameraDesktopPlugin;
+final microphones = await plugin.availableMicrophones();
+// e.g. Built-in Microphone (default), USB Microphone
+plugin.setCameraSettings(
+  camera,
+  CameraDesktopSettings(microphoneId: microphones[i].id),
+);
+```
+
+- **Default:** with no `microphoneId`, the system's default microphone when
+  the recording is set up (`isDefault` in the list), and video without sound
+  when there is none. `microphoneId` only matters with `enableAudio`.
+- **Exact or fail:** a chosen microphone is never replaced by another. When it
+  isn't there, initializing throws a `CameraException` with code
+  `microphone_unavailable`, and so does starting a recording when it was
+  unplugged since.
+- **Unplugged during a recording:** `onCameraError` reports it. On macOS and
+  Linux the video goes on without sound. On Windows the camera stops, as it
+  does when the default microphone is unplugged: `stopVideoRecording` returns
+  the recording up to there, and the camera has to be created again.
+- **Ids** stay the same while the device does, so they can be saved. Show
+  `name` to users; two microphones can share one.
+- **Platforms:** the id is the device's `uniqueID` on macOS, its endpoint ID
+  on Windows and its PulseAudio or PipeWire source name on Linux. On Linux,
+  the monitors of outputs are left out, and with ALSA alone the id is the
+  card's own and no microphone is marked as the default.
+
 ## Platform-Specific Setup
 
 ### Linux
@@ -267,6 +301,7 @@ No additional setup required.
 | Video recording | Yes | Yes | Yes |
 | Image streaming | Yes | Yes | Yes |
 | Audio recording | Yes | Yes | Yes |
+| Microphone selection | Yes | Yes | Yes |
 | Resolution presets | Yes | Yes | Yes |
 | Custom FPS | Yes | Yes | Yes |
 | Video bitrate control | Yes | Yes | Yes |

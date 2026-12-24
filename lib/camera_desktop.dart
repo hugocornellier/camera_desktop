@@ -9,3 +9,4 @@ library;
 export 'src/camera_desktop_plugin.dart';
 export 'src/capture_format.dart';
 export 'src/camera_settings.dart';
+export 'src/microphone.dart';

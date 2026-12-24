@@ -11,6 +11,7 @@ list(APPEND PLUGIN_SOURCES
   "camera.cc"
   "capture_formats.cc"
   "device_enumerator.cc"
+  "microphones.cc"
   "photo_handler.cc"
   "record_handler.cc"
   "image_stream_ffi.cc"

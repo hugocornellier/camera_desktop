@@ -16,6 +16,7 @@
 #include "capture_formats.h"
 #include "device_enumerator.h"
 #include "logging.h"
+#include "microphones.h"
 
 CameraDesktopPlugin* CameraDesktopPlugin::instance_ = nullptr;
 
@@ -174,6 +175,8 @@ void CameraDesktopPlugin::HandleMethodCall(
 
   if (method == "availableCameras") {
     HandleAvailableCameras(std::move(result));
+  } else if (method == "availableMicrophones") {
+    HandleAvailableMicrophones(std::move(result));
   } else if (method == "getPlatformCapabilities") {
     HandleGetPlatformCapabilities(std::move(result));
   } else if (method == "supportsCaptureFormatSelection") {
@@ -250,6 +253,29 @@ void CameraDesktopPlugin::HandleAvailableCameras(
       }));
     }
 
+    async_result->Success(flutter::EncodableValue(list));
+    CoUninitialize();
+  }).detach();
+}
+
+void CameraDesktopPlugin::HandleAvailableMicrophones(
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  auto* raw_result = result.release();
+  std::thread([raw_result]() {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> async_result(
+        raw_result);
+    flutter::EncodableList list;
+    for (const auto& microphone : microphones::List()) {
+      list.push_back(flutter::EncodableValue(flutter::EncodableMap{
+          {flutter::EncodableValue("id"),
+           flutter::EncodableValue(WideToUtf8(microphone.id))},
+          {flutter::EncodableValue("name"),
+           flutter::EncodableValue(WideToUtf8(microphone.name))},
+          {flutter::EncodableValue("isDefault"),
+           flutter::EncodableValue(microphone.is_default)},
+      }));
+    }
     async_result->Success(flutter::EncodableValue(list));
     CoUninitialize();
   }).detach();
@@ -506,6 +532,8 @@ void CameraDesktopPlugin::HandleInitialize(
   auto mirror_it = args.find(flutter::EncodableValue("mirror"));
   const bool* mirror =
       mirror_it == args.end() ? nullptr : std::get_if<bool>(&mirror_it->second);
+  // CameraDesktopSettings.microphoneId: exactly this microphone, or fail.
+  const char* microphone_id = string_arg("microphoneId");
   // CameraDesktopSettings.captureFormat: exactly this format, or fail.
   capture_format::Request format_request;
   auto format_it = args.find(flutter::EncodableValue("captureFormat"));
@@ -522,7 +550,9 @@ void CameraDesktopPlugin::HandleInitialize(
                          string_arg("yuv420Range")),
                      fixed_frame_rate != nullptr && *fixed_frame_rate,
                      has_format ? &format_request : nullptr,
-                     mirror == nullptr || *mirror);
+                     mirror == nullptr || *mirror,
+                     microphone_id ? Utf8ToWide(microphone_id)
+                                   : std::wstring());
 }
 
 void CameraDesktopPlugin::HandleTakePicture(

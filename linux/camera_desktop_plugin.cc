@@ -4,6 +4,7 @@
 #include <gst/gst.h>
 
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -12,6 +13,7 @@
 #include "camera.h"
 #include "capture_formats.h"
 #include "device_enumerator.h"
+#include "microphones.h"
 #include "pipewire_portal.h"
 
 int64_t camera_desktop_ffi_register_stream_handle(Camera* camera);
@@ -181,6 +183,26 @@ static void handle_available_capture_formats(CameraDesktopPlugin* self,
   fl_method_call_respond_success(method_call, result, nullptr);
 }
 
+static void handle_available_microphones(FlMethodCall* method_call) {
+  g_object_ref(method_call);
+  microphones::ListAsync(
+      [method_call](std::vector<microphones::Microphone> list) {
+        g_autoptr(FlValue) result = fl_value_new_list();
+        for (const auto& microphone : list) {
+          FlValue* entry = fl_value_new_map();
+          fl_value_set_string_take(
+              entry, "id", fl_value_new_string(microphone.id.c_str()));
+          fl_value_set_string_take(
+              entry, "name", fl_value_new_string(microphone.name.c_str()));
+          fl_value_set_string_take(entry, "isDefault",
+                                   fl_value_new_bool(microphone.is_default));
+          fl_value_append_take(result, entry);
+        }
+        fl_method_call_respond_success(method_call, result, nullptr);
+        g_object_unref(method_call);
+      });
+}
+
 static void handle_create(CameraDesktopPlugin* self,
                           FlMethodCall* method_call) {
   FlValue* args = fl_method_call_get_args(method_call);
@@ -325,10 +347,46 @@ static Camera* find_camera(CameraDesktopPlugin* self,
   return it->second.get();
 }
 
+// Looks up the microphone with |id|, then calls |then| with it and
+// |method_call|'s camera on the main thread, unless one of them is gone:
+// |method_call| then fails.
+static void with_microphone(
+    CameraDesktopPlugin* self, FlMethodCall* method_call,
+    const std::string& id,
+    std::function<void(Camera*, const microphones::Microphone&)> then) {
+  g_object_ref(self);
+  g_object_ref(method_call);
+  microphones::ListAsync([self, method_call, id,
+                          then](std::vector<microphones::Microphone> list) {
+    // The plugin or the camera may have been disposed meanwhile.
+    Camera* camera = self->data ? find_camera(self, method_call) : nullptr;
+    const microphones::Microphone* microphone = microphones::Find(list, id);
+    if (camera && microphone) {
+      then(camera, *microphone);
+    } else if (camera) {
+      g_autoptr(FlValue) details = fl_value_new_null();
+      fl_method_call_respond_error(method_call, "microphone_unavailable",
+                                   ("There is no microphone " + id).c_str(),
+                                   details, nullptr);
+    }
+    g_object_unref(method_call);
+    g_object_unref(self);
+  });
+}
+
 static void handle_initialize(CameraDesktopPlugin* self,
                               FlMethodCall* method_call) {
   Camera* camera = find_camera(self, method_call);
   if (!camera) return;
+  const std::string microphone_id = camera->RequestedMicrophoneId(method_call);
+  if (!microphone_id.empty() && camera->state() == CameraState::kCreated) {
+    with_microphone(self, method_call, microphone_id,
+                    [method_call](Camera* found,
+                                  const microphones::Microphone&) {
+                      found->Initialize(method_call);
+                    });
+    return;
+  }
   // Camera::Initialize responds asynchronously.
   camera->Initialize(method_call);
 }
@@ -344,7 +402,15 @@ static void handle_start_video_recording(CameraDesktopPlugin* self,
                                          FlMethodCall* method_call) {
   Camera* camera = find_camera(self, method_call);
   if (!camera) return;
-  camera->StartVideoRecording(method_call);
+  if (!camera->chosen_microphone_id().empty()) {
+    with_microphone(self, method_call, camera->chosen_microphone_id(),
+                    [method_call](Camera* found,
+                                  const microphones::Microphone& microphone) {
+                      found->StartVideoRecording(method_call, &microphone);
+                    });
+    return;
+  }
+  camera->StartVideoRecording(method_call, nullptr);
 }
 
 static void handle_stop_video_recording(CameraDesktopPlugin* self,
@@ -452,6 +518,8 @@ static void camera_desktop_plugin_handle_method_call(
     handle_supports_capture_format_selection(method_call);
   } else if (strcmp(method, "availableCaptureFormats") == 0) {
     handle_available_capture_formats(self, method_call);
+  } else if (strcmp(method, "availableMicrophones") == 0) {
+    handle_available_microphones(method_call);
   } else if (strcmp(method, "create") == 0) {
     handle_create(self, method_call);
   } else if (strcmp(method, "initialize") == 0) {

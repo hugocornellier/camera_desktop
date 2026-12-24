@@ -1,6 +1,7 @@
 import 'package:camera_platform_interface/camera_platform_interface.dart';
 
 import 'capture_format.dart';
+import 'microphone.dart';
 
 /// The luma range of `ImageFormatGroup.yuv420` image stream frames.
 enum CameraDesktopYuvRange {
@@ -23,6 +24,7 @@ class CameraDesktopSettings {
     this.fixedFrameRate = false,
     this.captureFormat,
     this.mirror = true,
+    this.microphoneId,
   });
 
   /// The luma range of `ImageFormatGroup.yuv420` image stream frames (how
@@ -71,21 +73,40 @@ class CameraDesktopSettings {
   /// the camera runs.
   final bool mirror;
 
+  /// The [CameraDesktopMicrophone.id] of the microphone to record sound from;
+  /// null (the default) uses the system's default microphone. Only used with
+  /// `MediaSettings.enableAudio`.
+  ///
+  /// Exact or fail: another microphone never takes its place. Initializing
+  /// the camera throws a `CameraException` with code `microphone_unavailable`
+  /// when the microphone isn't there, and so does starting a recording when
+  /// it was unplugged since. When it is unplugged during a recording,
+  /// `onCameraError` reports it, and the video goes on without sound (on
+  /// Windows, the camera stops and the recording ends there). With null,
+  /// video is recorded without sound when there is no microphone.
+  final String? microphoneId;
+
   @override
   bool operator ==(Object other) =>
       other is CameraDesktopSettings &&
       other.yuv420Range == yuv420Range &&
       other.fixedFrameRate == fixedFrameRate &&
       other.captureFormat == captureFormat &&
-      other.mirror == mirror;
+      other.mirror == mirror &&
+      other.microphoneId == microphoneId;
 
   @override
-  int get hashCode =>
-      Object.hash(yuv420Range, fixedFrameRate, captureFormat, mirror);
+  int get hashCode => Object.hash(
+    yuv420Range,
+    fixedFrameRate,
+    captureFormat,
+    mirror,
+    microphoneId,
+  );
 
   @override
   String toString() =>
       'CameraDesktopSettings(yuv420Range: ${yuv420Range.name}, '
       'fixedFrameRate: $fixedFrameRate, captureFormat: $captureFormat, '
-      'mirror: $mirror)';
+      'mirror: $mirror, microphoneId: $microphoneId)';
 }
