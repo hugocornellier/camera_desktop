@@ -734,7 +734,10 @@ HRESULT Camera::AddMirrorEffects(IMFCaptureSource* source) {
     }
     ComPtr<IMFMediaType> current;
     source->GetCurrentDeviceMediaType(i, &current);
-    source->RemoveAllEffects(i);
+    // No RemoveAllEffects first: a new engine has none, and that call, made
+    // while the device media type is being set, now and then made the engine
+    // drop what was queued after it, so that the preview or a recording
+    // never started.
     ComPtr<MirrorTransform> effect =
         Microsoft::WRL::Make<MirrorTransform>(current.Get(), mirrored);
     if (!effect) {

@@ -7,6 +7,7 @@
 ### Fixes
 
 * macOS: errors of a running camera (a capture session error or interruption) now reach `onCameraError`. They were sent without the description the Dart side reads, so they were lost.
+* Windows: opening a camera could now and then (up to 1 in 100 times in a stress test) give no frames, or a `startVideoRecording` that never returned. Since 3.0.0, a needless call before adding the mirror effect made Media Foundation drop the start of the preview or the recording. Without it, 3 of 10,000 openings in the same test still stalled.
 
 ### Tests
 
