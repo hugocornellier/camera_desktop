@@ -30,7 +30,7 @@ Add `camera_desktop` alongside `camera` in your `pubspec.yaml`:
 ```yaml
 dependencies:
   camera: ^0.12.0
-  camera_desktop: ^3.0.1
+  camera_desktop: ^3.1.0
 ```
 
 One package covers all three platforms. Needs Flutter 3.41+ (Dart 3.11+) and
