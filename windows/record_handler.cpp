@@ -140,7 +140,8 @@ HRESULT RecordHandler::InitRecordSink(IMFCaptureEngine* capture_engine,
                                       IMFMediaType* base_capture_media_type,
                                       const std::wstring& path,
                                       bool enable_audio, int fps,
-                                      int video_bitrate, int audio_bitrate) {
+                                      int video_bitrate, int audio_bitrate,
+                                      bool require_audio) {
   DebugLog("InitRecordSink: entry enable_audio=" + std::to_string(enable_audio) +
            " fps=" + std::to_string(fps) +
            " video_bitrate=" + std::to_string(video_bitrate) +
@@ -186,7 +187,8 @@ HRESULT RecordHandler::InitRecordSink(IMFCaptureEngine* capture_engine,
     return hr;
   }
 
-  // Audio stream, AAC. Non-fatal: record continues without audio on failure.
+  // Audio stream, AAC. Non-fatal unless |require_audio|: record continues
+  // without audio on failure.
   if (enable_audio) {
     ComPtr<IMFMediaType> audio_type;
     HRESULT audio_hr = BuildAudioOutputType(&audio_type, audio_bitrate);
@@ -197,9 +199,11 @@ HRESULT RecordHandler::InitRecordSink(IMFCaptureEngine* capture_engine,
           audio_type.Get(), nullptr, &audio_stream_index);
       if (FAILED(add_audio_hr)) {
         DebugLog("InitRecordSink: AddStream (audio) failed (non-fatal) " + HrToString(add_audio_hr));
+        if (require_audio) return add_audio_hr;
       }
     } else {
       DebugLog("InitRecordSink: BuildAudioOutputType failed (non-fatal), recording without audio " + HrToString(audio_hr));
+      if (require_audio) return audio_hr;
     }
   } else {
     DebugLog("InitRecordSink: audio disabled, skipping audio stream");

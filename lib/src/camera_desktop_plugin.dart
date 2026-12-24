@@ -9,6 +9,7 @@ import 'package:stream_transform/stream_transform.dart';
 import 'camera_settings.dart';
 import 'capture_format.dart';
 import 'image_stream_ffi.dart';
+import 'microphone.dart';
 
 /// Desktop implementation of [CameraPlatform].
 ///
@@ -175,6 +176,21 @@ class CameraDesktopPlugin extends CameraPlatform {
   /// `CameraController`, pass its `cameraId`.
   CameraDesktopActiveCaptureFormat? activeCaptureFormat(int cameraId) =>
       _activeCaptureFormats[cameraId];
+
+  /// The microphones that can record now, for
+  /// [CameraDesktopSettings.microphoneId]. Empty when there are none.
+  ///
+  /// Needs no microphone permission, and doesn't ask for it.
+  Future<List<CameraDesktopMicrophone>> availableMicrophones() async {
+    try {
+      final result = await _channel.invokeListMethod<Map<Object?, Object?>>(
+        'availableMicrophones',
+      );
+      return [...?result?.map(CameraDesktopMicrophone.fromMap)];
+    } on PlatformException catch (e) {
+      throw CameraException(e.code, e.message);
+    }
+  }
 
   /// Broadcast stream for all camera events, filtered by cameraId downstream.
   final StreamController<CameraEvent> _eventStreamController =
@@ -386,6 +402,7 @@ class CameraDesktopPlugin extends CameraPlatform {
     final fixedFrameRate = settings?.fixedFrameRate ?? false;
     final captureFormat = settings?.captureFormat;
     final mirror = settings?.mirror ?? true;
+    final microphoneId = settings?.microphoneId;
     try {
       // Exact or fail: a request is never silently replaced by the preset.
       if (captureFormat != null &&
@@ -393,6 +410,13 @@ class CameraDesktopPlugin extends CameraPlatform {
         throw PlatformException(
           code: 'capture_format_unsupported',
           message: 'This camera or platform cannot select capture formats',
+        );
+      }
+      // Not a choice of the default: the platforms could read it as one.
+      if (microphoneId == '') {
+        throw PlatformException(
+          code: 'microphone_unavailable',
+          message: 'The microphone id is empty',
         );
       }
       final result = await _channel.invokeMapMethod<String, dynamic>(
@@ -405,6 +429,7 @@ class CameraDesktopPlugin extends CameraPlatform {
           if (fixedFrameRate) 'fixedFrameRate': true,
           if (captureFormat != null) 'captureFormat': captureFormat.toMap(),
           if (!mirror) 'mirror': false,
+          'microphoneId': ?microphoneId,
         },
       );
       final active = CameraDesktopActiveCaptureFormat.fromMap(

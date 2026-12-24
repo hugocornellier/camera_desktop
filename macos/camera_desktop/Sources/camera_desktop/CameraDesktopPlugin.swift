@@ -65,6 +65,8 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
         switch call.method {
         case "availableCameras":
             handleAvailableCameras(result: result)
+        case "availableMicrophones":
+            handleAvailableMicrophones(result: result)
         case "getPlatformCapabilities":
             handleGetPlatformCapabilities(result: result)
         case "supportsCaptureFormatSelection":
@@ -106,6 +108,7 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
             "supportsMirrorControl": true,
             "supportsVideoFpsControl": true,
             "supportsVideoBitrateControl": true,
+            "supportsAudioBitrateControl": true,
         ])
     }
 
@@ -118,6 +121,17 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
                     "lensDirection": device.lensDirection,
                     "sensorOrientation": device.sensorOrientation,
                 ]
+            }
+            DispatchQueue.main.async {
+                result(list)
+            }
+        }
+    }
+
+    private func handleAvailableMicrophones(result: @escaping FlutterResult) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let list = DeviceEnumerator.enumerateMicrophones().map {
+                ["id": $0.id, "name": $0.name, "isDefault": $0.isDefault] as [String: Any]
             }
             DispatchQueue.main.async {
                 result(list)
@@ -269,6 +283,7 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
                            fixedFrameRate: args?["fixedFrameRate"] as? Bool ?? false,
                            captureFormat: captureFormat,
                            mirror: args?["mirror"] as? Bool ?? true,
+                           microphoneId: args?["microphoneId"] as? String,
                            result: result)
     }
 

@@ -1,3 +1,23 @@
+## 3.1.0
+
+### Features
+
+* Choose the microphone that records, on macOS, Linux and Windows. `CameraDesktopPlugin.availableMicrophones()` lists the microphones (`CameraDesktopMicrophone`: `id`, `name` and `isDefault`), and `CameraDesktopSettings(microphoneId: ...)` records with exactly the one chosen. When it isn't there, initializing fails with `microphone_unavailable`, and so does starting a recording when it was unplugged since; it is never replaced by another. When it is unplugged during a recording, `onCameraError` reports it and the video goes on without sound (on Windows, the camera stops and the recording ends there). Without a `microphoneId`, recordings use the system's default microphone, as before.
+* The example app has a microphone menu in its settings, and shows camera errors.
+
+### Documentation
+
+* The README is shorter and in simpler sentences. It now also covers errors, streaming while recording, where files are saved, and the Linux packages that recording needs (the install commands lacked them).
+
+### Fixes
+
+* `getPlatformCapabilities()` now returns `supportsAudioBitrateControl`, as the README said. `audioBitrate` already worked on every platform.
+* macOS: errors of a running camera (a capture session error or interruption) now reach `onCameraError`. They were sent without the description the Dart side reads, so they were lost.
+
+### Tests
+
+* A microphone integration test on Linux CI, with PulseAudio and with PipeWire: two virtual microphones, each with its own tone, recorded with each chosen and with none, whichever is the default, and the tone found in each recording; and the chosen one unplugged before and during a recording. On Windows CI, which has no microphone, the list, an unknown microphone and none chosen. XCTests on macOS for the list, an unknown microphone, and a recording whose sound ends early.
+
 ## 3.0.1
 
 ### Fixes

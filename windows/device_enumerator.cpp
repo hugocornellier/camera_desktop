@@ -14,20 +14,6 @@
 using Microsoft::WRL::ComPtr;
 
 // ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-static std::wstring Utf8ToWide(const std::string& s) {
-  if (s.empty()) return {};
-  int size = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(),
-                                 nullptr, 0);
-  std::wstring w(size, L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(),
-                      w.data(), size);
-  return w;
-}
-
-// ---------------------------------------------------------------------------
 // DeviceEnumerator
 // ---------------------------------------------------------------------------
 

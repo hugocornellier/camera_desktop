@@ -7,7 +7,30 @@ struct DeviceInfo {
     let sensorOrientation: Int
 }
 
+struct MicrophoneInfo: Equatable {
+    let id: String
+    let name: String
+    let isDefault: Bool
+}
+
 class DeviceEnumerator {
+    /// The microphones for `CameraDesktopPlugin.availableMicrophones`.
+    static func enumerateMicrophones() -> [MicrophoneInfo] {
+        let devices = AVCaptureDevice.captureDevices(mediaType: .audio)
+        return microphones(devices.map { ($0.uniqueID, $0.localizedName) },
+                           defaultId: AVCaptureDevice.default(for: .audio)?.uniqueID)
+    }
+
+    /// Marks the default: the one `CameraSession` opens when none is chosen,
+    /// which is the first when the system names none.
+    static func microphones(_ devices: [(id: String, name: String)],
+                            defaultId: String?) -> [MicrophoneInfo] {
+        let chosen = defaultId ?? devices.first?.id
+        return devices.map {
+            MicrophoneInfo(id: $0.id, name: $0.name, isDefault: $0.id == chosen)
+        }
+    }
+
     /// Enumerates available video capture devices.
     static func enumerateDevices() -> [DeviceInfo] {
         let devices = AVCaptureDevice.captureDevices(mediaType: .video)
