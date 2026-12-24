@@ -3,6 +3,7 @@
 ### Fixes
 
 * macOS and Windows: recordings use the system's default microphone instead of the first one listed (#38, thanks @azamat7g). The first can be a virtual device, which recorded a silent audio track. Linux already lets the system choose (`autoaudiosrc`), so it is unchanged.
+* Windows: opening a camera could now and then (up to 1 in 100 times in a stress test) give no frames, or a `startVideoRecording` that never returned. Since 3.0.0, a needless call before adding the mirror effect made Media Foundation drop the start of the preview or the recording. Without it, 3 of 10,000 openings in the same test still stalled.
 
 ## 3.0.0
 
