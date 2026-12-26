@@ -3,6 +3,7 @@
 #include <mferror.h>
 #include <mmdeviceapi.h>
 #include <objbase.h>
+#include <wrl/implements.h>
 
 #include <utility>
 
@@ -80,6 +81,38 @@ HRESULT CreateAudioType(const GUID& subtype, UINT32 bytes_per_second,
 
 }  // namespace
 
+// Asynchronous: a blocking ReadSample may never return after a shutdown.
+class SquareRecorder::MicrophoneCallback
+    : public Microsoft::WRL::RuntimeClass<
+          Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
+          IMFSourceReaderCallback> {
+ public:
+  explicit MicrophoneCallback(SquareRecorder* recorder)
+      : recorder_(recorder) {}
+
+  // Waits for a sample being handled; later ones are ignored.
+  void Detach() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    recorder_ = nullptr;
+  }
+
+  IFACEMETHODIMP OnReadSample(HRESULT status, DWORD, DWORD flags,
+                              LONGLONG sample_time,
+                              IMFSample* sample) override {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (recorder_) {
+      recorder_->OnMicrophoneSample(status, flags, sample_time, sample);
+    }
+    return S_OK;
+  }
+  IFACEMETHODIMP OnFlush(DWORD) override { return S_OK; }
+  IFACEMETHODIMP OnEvent(DWORD, IMFMediaEvent*) override { return S_OK; }
+
+ private:
+  std::mutex mutex_;
+  SquareRecorder* recorder_;
+};
+
 SquareRecorder::SquareRecorder(Options options)
     : options_(std::move(options)), crop_(options_.square) {}
 
@@ -100,7 +133,12 @@ HRESULT SquareRecorder::Start() {
   if (FAILED(hr)) hr = CreateWriter(false);
   if (FAILED(hr)) return hr;
   if (microphone_reader_) {
-    audio_thread_ = std::thread(&SquareRecorder::AudioLoop, this);
+    hr = ReadMicrophone();
+    if (FAILED(hr)) {
+      DebugLog("SquareRecorder: cannot read the microphone " +
+               HrToString(hr));
+      if (!options_.microphone_id.empty()) return hr;
+    }
   }
   return S_OK;
 }
@@ -123,9 +161,18 @@ HRESULT SquareRecorder::OpenMicrophone() {
                    options_.microphone_id.c_str());
   }
   if (SUCCEEDED(hr)) hr = MFCreateDeviceSource(attrs.Get(), &microphone_);
+  ComPtr<IMFAttributes> reader_attrs;
+  if (SUCCEEDED(hr)) hr = MFCreateAttributes(&reader_attrs, 1);
   if (SUCCEEDED(hr)) {
-    hr = MFCreateSourceReaderFromMediaSource(microphone_.Get(), nullptr,
-                                             &microphone_reader_);
+    microphone_callback_ = Microsoft::WRL::Make<MicrophoneCallback>(this);
+    hr = microphone_callback_
+             ? reader_attrs->SetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK,
+                                        microphone_callback_.Get())
+             : E_OUTOFMEMORY;
+  }
+  if (SUCCEEDED(hr)) {
+    hr = MFCreateSourceReaderFromMediaSource(
+        microphone_.Get(), reader_attrs.Get(), &microphone_reader_);
   }
   if (FAILED(hr)) return hr;
 
@@ -143,11 +190,11 @@ HRESULT SquareRecorder::OpenMicrophone() {
 }
 
 void SquareRecorder::CloseMicrophone() {
-  stopping_ = true;
-  // Ends a ReadSample that is waiting for sound.
+  // Detach first: a sample being handled still uses the reader.
+  if (microphone_callback_) microphone_callback_->Detach();
   if (microphone_) microphone_->Shutdown();
-  if (audio_thread_.joinable()) audio_thread_.join();
   microphone_reader_.Reset();
+  microphone_callback_.Reset();
   microphone_.Reset();
 }
 
@@ -271,30 +318,34 @@ void SquareRecorder::AddFrame(const uint8_t* bgra, int width, int height,
   last_video_time_ = time;
 }
 
-void SquareRecorder::AudioLoop() {
-  CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-  while (!stopping_) {
-    DWORD flags = 0;
-    LONGLONG sample_time = 0;
-    ComPtr<IMFSample> sample;
-    HRESULT hr = microphone_reader_->ReadSample(
-        static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), 0, nullptr,
-        &flags, &sample_time, &sample);
-    if (FAILED(hr) ||
-        (flags & (MF_SOURCE_READERF_ERROR | MF_SOURCE_READERF_ENDOFSTREAM))) {
-      DebugLog("SquareRecorder: microphone ended " + HrToString(hr));
-      break;
-    }
-    if (!sample) continue;
+HRESULT SquareRecorder::ReadMicrophone() {
+  return microphone_reader_->ReadSample(
+      static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), 0, nullptr,
+      nullptr, nullptr, nullptr);
+}
+
+void SquareRecorder::OnMicrophoneSample(HRESULT status, DWORD flags,
+                                        LONGLONG sample_time,
+                                        IMFSample* sample) {
+  if (FAILED(status) ||
+      (flags & (MF_SOURCE_READERF_ERROR | MF_SOURCE_READERF_ENDOFSTREAM))) {
+    DebugLog("SquareRecorder: microphone ended " + HrToString(status));
+    return;
+  }
+  if (sample) {
     std::lock_guard<std::mutex> lk(mutex_);
     // The recording starts with the first video frame.
-    if (!writer_ || !has_video_) continue;
-    const LONGLONG time = RecordingTime(&audio_time_, sample_time);
-    if (SUCCEEDED(sample->SetSampleTime(time))) {
-      writer_->WriteSample(audio_stream_, sample.Get());
+    if (writer_ && has_video_) {
+      const LONGLONG time = RecordingTime(&audio_time_, sample_time);
+      if (SUCCEEDED(sample->SetSampleTime(time))) {
+        writer_->WriteSample(audio_stream_, sample);
+      }
     }
   }
-  CoUninitialize();
+  const HRESULT hr = ReadMicrophone();
+  if (FAILED(hr)) {
+    DebugLog("SquareRecorder: microphone ended " + HrToString(hr));
+  }
 }
 
 HRESULT SquareRecorder::Finish() {

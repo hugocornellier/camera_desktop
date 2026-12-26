@@ -5,12 +5,10 @@
 #include <mfreadwrite.h>
 #include <wrl/client.h>
 
-#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <string>
-#include <thread>
 
 #include "square_crop.h"
 
@@ -54,6 +52,8 @@ class SquareRecorder {
   const Options& options() const { return options_; }
 
  private:
+  class MicrophoneCallback;
+
   // Maps a stream's own sample times to the recording's, which start at 0
   // with the first video frame.
   struct Timeline {
@@ -66,7 +66,10 @@ class SquareRecorder {
   HRESULT CreateWriter(bool audio);
   HRESULT AddVideoStream(IMFSinkWriter* writer);
   HRESULT AddAudioStream(IMFSinkWriter* writer);
-  void AudioLoop();
+  // Also requests the next sample.
+  void OnMicrophoneSample(HRESULT status, DWORD flags, LONGLONG sample_time,
+                          IMFSample* sample);
+  HRESULT ReadMicrophone();
   LONGLONG RecordingTime(Timeline* timeline, LONGLONG sample_time);
 
   const Options options_;
@@ -84,9 +87,8 @@ class SquareRecorder {
   Timeline audio_time_;
   LONGLONG last_video_time_ = -1;
 
-  // Set by Start, before the audio thread runs.
+  // Not guarded by mutex_: set before the first read, reset after Detach.
   Microsoft::WRL::ComPtr<IMFMediaSource> microphone_;
   Microsoft::WRL::ComPtr<IMFSourceReader> microphone_reader_;
-  std::thread audio_thread_;
-  std::atomic<bool> stopping_{false};
+  Microsoft::WRL::ComPtr<MicrophoneCallback> microphone_callback_;
 };
