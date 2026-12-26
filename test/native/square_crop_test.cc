@@ -124,10 +124,10 @@ void TestReusesItselfWhenTheFrameSizeChanges() {
   Config config;
   config.size = 100;
   SquareCrop crop(config);
-  const Frame a(640, 480, 0, kRed), b(320, 240, 0, kBlue);
-  for (const Frame* f : {&a, &b, &a}) {
+  const Frame red(640, 480, 0, kRed), blue(320, 240, 0, kBlue);
+  for (const Frame* f : {&red, &blue, &red}) {
     const Bytes square = crop.Crop(f->bytes.data(), f->width, f->height, f->stride);
-    CHECK_BYTES(At(square, 100, 50, 50), f == &b ? kBlue : kRed);
+    CHECK_BYTES(At(square, 100, 50, 50), f == &blue ? kBlue : kRed);
   }
 }
 
