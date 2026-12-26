@@ -9,12 +9,16 @@
 #include <vector>
 
 #include "microphones.h"
+#include "square_crop.h"
 
 // Records the camera pipeline's tee to a file. Each recording gets its own
 // branch, built when it starts and removed when its file is done:
 //
 // Video:
 //   tee → queue → videoconvert → encoder → h264parse → mux → filesink
+//
+// Square recordings (CameraDesktopSettings.squareSize) add, after the queue:
+//   videocrop → videoscale → capsfilter (its frames get the overlay)
 //
 // Audio (optional, when enable_audio is true):
 //   autoaudiosrc → queue → audioconvert → audioresample → encoder → mux
@@ -41,6 +45,7 @@ class RecordHandler {
   // Sets what the next recording uses, and checks an H.264 encoder exists.
   // |tee| is the pipeline tee element to branch from. |width|, |height| and
   // |fps| describe the video (the branch takes whatever the tee delivers).
+  // |square| makes the recording square when it has a size.
   // |enable_audio| adds an audio source and encoder to the recording: the
   // system's default microphone, or |microphone| when it isn't null. With a
   // |microphone|, StartRecording fails instead of recording without sound.
@@ -48,6 +53,7 @@ class RecordHandler {
   bool Setup(GstElement* pipeline, GstElement* tee,
              int width, int height, int fps, int video_bitrate,
              int audio_bitrate, bool enable_audio,
+             const square_crop::Config& square,
              const microphones::Microphone* microphone, GError** error);
 
   // Builds the recording branch, writing to |output_path|, and attaches it
@@ -84,10 +90,15 @@ class RecordHandler {
   static GstPadProbeReturn OnTeePadIdle(GstPad* pad, GstPadProbeInfo* info,
                                         gpointer user_data);
   static gboolean OnStopped(gpointer user_data);
+  static GstPadProbeReturn OnSquareFrame(GstPad* pad, GstPadProbeInfo* info,
+                                         gpointer user_data);
 
   // Creates |factory| as |name| and adds it to the pipeline and the branch.
   GstElement* Add(const char* factory, const char* name);
   bool BuildVideoBranch(const std::string& output_path, GError** error);
+  // Adds the elements that make frames square after |from|. Returns the last
+  // one, or null on failure.
+  GstElement* AddSquareCrop(GstElement* from);
   bool BuildAudioBranch(GError** error);
   // Sets the branch's elements to NULL, removes them from the pipeline and
   // releases the tee pad. Safe on a partly built branch.
@@ -101,6 +112,9 @@ class RecordHandler {
   int video_bitrate_ = 0;
   int audio_bitrate_ = 0;
   bool enable_audio_ = false;
+  int width_ = 0;
+  int height_ = 0;
+  square_crop::Config square_;
   bool has_microphone_ = false;  // A microphone was chosen: microphone_.
   microphones::Microphone microphone_;
 

@@ -217,7 +217,8 @@ plugin.setCameraSettings(
 - **Unplugged while recording:** `onCameraError` reports it. On macOS and Linux
   the video goes on without sound. On Windows the camera stops:
   `stopVideoRecording` returns the video so far, then create the camera again.
-  Windows does the same when the default microphone is unplugged.
+  Windows does the same when the default microphone is unplugged. Square
+  recordings go on without sound on Windows too.
 - **Save the `id`, show the `name`.** Ids are stable; names can repeat.
 - **Linux with ALSA alone:** no microphone is marked as the default.
 
@@ -312,6 +313,7 @@ unless `enableAudio` is false.
 | Video bitrate control | Yes | Yes | Yes |
 | Audio bitrate control | Yes | Yes | Yes |
 | Mirror control | Yes | Yes | Yes |
+| Square pictures and videos | Yes | Yes | Yes |
 
 ## Mirror / Flip Behavior
 
@@ -331,6 +333,44 @@ Changing it keeps the capture format, size and frame rate.
 **Upgrading from before 3.0.0 on Windows:** only the preview was mirrored then.
 Now everything is. Remove any flipping you did yourself, or set `mirror: false`
 (which also unmirrors the preview).
+
+## Square Pictures and Videos
+
+Pictures and recordings can be square, for profile pictures or round
+video messages, for example. Set `squareSize` before the camera is initialized:
+
+```dart
+plugin.setCameraSettings(camera, const CameraDesktopSettings(squareSize: 480));
+```
+
+The center of each frame is cropped and scaled to 480x480, so the sides are not
+in the file. The preview and the image stream keep the whole frame. To show what
+will be captured, crop the preview widget:
+
+```dart
+AspectRatio(
+  aspectRatio: 1,
+  child: FittedBox(
+    fit: BoxFit.cover,
+    clipBehavior: Clip.hardEdge,
+    child: SizedBox.fromSize(
+      size: controller.value.previewSize,
+      child: controller.buildPreview(),
+    ),
+  ),
+)
+```
+
+`squareOverlay` draws an encoded picture over the square, in the file itself. A
+black PNG with a transparent circle makes the video round, and any other shape,
+color or watermark works the same way:
+
+```dart
+CameraDesktopSettings(squareSize: 480, squareOverlay: pngBytes)
+```
+
+The file is still a square, with the overlay's color around the shape. The
+example app draws such overlays (`example/lib/capture_shape.dart`).
 
 ## Image Stream Format
 

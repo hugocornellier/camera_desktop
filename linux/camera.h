@@ -17,6 +17,7 @@
 #include "microphones.h"
 #include "pixel_utils.h"
 #include "record_handler.h"
+#include "square_crop.h"
 
 enum class CameraBackend {
   kV4L2,       // Traditional /dev/video* + v4l2src
@@ -79,7 +80,8 @@ class Camera {
   // stream's format (see pixel_utils::SelectStreamFormat), and
   // `fixedFrameRate` asks the camera to hold its frame rate in dim light
   // (see HoldFrameRate). `captureFormat` (CameraDesktopSettings.captureFormat)
-  // captures in exactly that format instead of the preset's. `microphoneId`
+  // captures in exactly that format instead of the preset's. `squareSize` and
+  // `squareOverlay` make pictures and recordings square. `microphoneId`
   // (CameraDesktopSettings.microphoneId) is what chosen_microphone_id then
   // returns; the caller has checked that it is there.
   void Initialize(FlMethodCall* method_call);
@@ -206,6 +208,9 @@ class Camera {
   // method a (re)built pipeline starts with.
   std::atomic<bool> mirrored_{true};
   frame_rate_hold::HoldResult frame_rate_hold_;
+  // CameraDesktopSettings.squareSize and squareOverlay, set by Initialize;
+  // main thread only.
+  square_crop::Config square_;
 
   // FFI image stream shared buffer.
   // NOTE: The |ready| field acts as a release/acquire flag between the

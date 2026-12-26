@@ -71,6 +71,9 @@ class CameraSession: NSObject {
     private var captureFormatRequest: CaptureFormatChooser.Request?
     /// Whether frames are mirrored from the start (`CameraDesktopSettings.mirror`).
     private var mirrorRequested = true
+    /// Crops pictures and recordings, not the preview or the image stream
+    /// (`CameraDesktopSettings.squareSize`); nil to keep the whole frame.
+    private var squareCrop: SquareCrop?
     /// The microphone the app chose (`CameraDesktopSettings.microphoneId`), or
     /// nil for the system's default. Internal, for tests.
     var microphoneId: String?
@@ -129,18 +132,21 @@ class CameraSession: NSObject {
     ///
     /// With [fixedFrameRate] the camera may not slow down below its frame
     /// rate in dim light (see `applyFrameRate`). Frames are mirrored unless
-    /// [mirror] is false. With [microphoneId], fails unless that microphone
-    /// can record; it is ignored without `enableAudio`.
+    /// [mirror] is false. With [squareCrop], pictures and recordings are square.
+    /// With [microphoneId], fails unless that microphone can record; it is
+    /// ignored without `enableAudio`.
     func initialize(pixelFormat: OSType = kCVPixelFormatType_32BGRA,
                     fixedFrameRate: Bool = false,
                     captureFormat: CaptureFormatChooser.Request? = nil,
                     mirror: Bool = true,
+                    squareCrop: SquareCrop? = nil,
                     microphoneId: String? = nil,
                     result: @escaping FlutterResult) {
         self.pixelFormat = pixelFormat
         self.fixedFrameRateRequested = fixedFrameRate
         self.captureFormatRequest = captureFormat
         self.mirrorRequested = mirror
+        self.squareCrop = squareCrop
         self.microphoneId = config.enableAudio ? microphoneId : nil
         AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
             guard let self = self else { return }
@@ -398,6 +404,8 @@ class CameraSession: NSObject {
         pendingInitResult = result
         firstFrameReceived = false
 
+        squareCrop?.warmUp()
+
         // Start running, the first frame callback will respond to the pending result.
         session.startRunning()
         // Held until now: starting the session otherwise re-applies the preset's format.
@@ -477,8 +485,10 @@ class CameraSession: NSObject {
         }
 
         let path = PhotoHandler.generatePath(cameraId: cameraId)
+        let squareCrop = self.squareCrop
         sessionQueue.async {
-            let success = PhotoHandler.takePicture(from: buffer, outputPath: path)
+            let picture = squareCrop == nil ? buffer : squareCrop?.crop(buffer)
+            let success = picture.map { PhotoHandler.takePicture(from: $0, outputPath: path) } ?? false
             DispatchQueue.main.async {
                 if success {
                     result(path)
@@ -508,8 +518,8 @@ class CameraSession: NSObject {
             }
             do {
                 _ = try self.recordHandler.startRecording(
-                    width: self.actualWidth,
-                    height: self.actualHeight,
+                    width: self.squareCrop?.size ?? self.actualWidth,
+                    height: self.squareCrop?.size ?? self.actualHeight,
                     targetFps: self.config.targetFps,
                     targetBitrate: self.config.targetBitrate,
                     audioBitrate: self.config.audioBitrate,
@@ -769,7 +779,13 @@ extension CameraSession: AVCaptureVideoDataOutputSampleBufferDelegate,
         }
 
         // Append to recording if active.
-        recordHandler.appendVideoBuffer(sampleBuffer)
+        if let squareCrop = squareCrop {
+            if recordHandler.isRecording, let square = squareCrop.crop(sampleBuffer) {
+                recordHandler.appendVideoBuffer(square)
+            }
+        } else {
+            recordHandler.appendVideoBuffer(sampleBuffer)
+        }
 
         // Send frame to Dart image stream if active.
         if imageStreaming {

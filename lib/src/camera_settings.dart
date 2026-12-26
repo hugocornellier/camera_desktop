@@ -1,4 +1,8 @@
+import 'dart:typed_data';
+
 import 'package:camera_platform_interface/camera_platform_interface.dart';
+
+import 'package:flutter/foundation.dart' show listEquals;
 
 import 'capture_format.dart';
 import 'microphone.dart';
@@ -24,8 +28,17 @@ class CameraDesktopSettings {
     this.fixedFrameRate = false,
     this.captureFormat,
     this.mirror = true,
+    this.squareSize,
+    this.squareOverlay,
     this.microphoneId,
-  });
+  }) : assert(
+         squareSize == null || (squareSize > 0 && squareSize % 2 == 0),
+         'squareSize must be positive and even',
+       ),
+       assert(
+         squareOverlay == null || squareSize != null,
+         'squareOverlay needs squareSize',
+       );
 
   /// The luma range of `ImageFormatGroup.yuv420` image stream frames (how
   /// frames are delivered, not how the camera captures them).
@@ -73,6 +86,23 @@ class CameraDesktopSettings {
   /// the camera runs.
   final bool mirror;
 
+  /// The side, in pixels, of square pictures and recordings; null (the
+  /// default) keeps the camera's whole frame.
+  ///
+  /// The center of each frame is cropped to a square and scaled to this size,
+  /// so what is left out is not in the file. The preview and the image stream
+  /// keep the whole frame. Must be even, as video encoders require.
+  final int? squareSize;
+
+  /// An encoded picture (such as a PNG) drawn over square pictures and
+  /// recordings, stretched to [squareSize], which it needs; null for none.
+  ///
+  /// Where it is opaque, the camera's picture is not in the file. A color with
+  /// a transparent hole gives the capture that hole's shape (a circle, for
+  /// example); a transparent picture with a logo is a watermark. Files are
+  /// never transparent themselves: JPEG and H.264 can't be.
+  final Uint8List? squareOverlay;
+
   /// The [CameraDesktopMicrophone.id] of the microphone to record sound from;
   /// null (the default) uses the system's default microphone. Only used with
   /// `MediaSettings.enableAudio`.
@@ -82,8 +112,9 @@ class CameraDesktopSettings {
   /// when the microphone isn't there, and so does starting a recording when
   /// it was unplugged since. When it is unplugged during a recording,
   /// `onCameraError` reports it, and the video goes on without sound (on
-  /// Windows, the camera stops and the recording ends there). With null,
-  /// video is recorded without sound when there is no microphone.
+  /// Windows, the camera stops and the recording ends there, unless
+  /// [squareSize] is set). With null, video is recorded without sound when
+  /// there is no microphone.
   final String? microphoneId;
 
   @override
@@ -93,6 +124,8 @@ class CameraDesktopSettings {
       other.fixedFrameRate == fixedFrameRate &&
       other.captureFormat == captureFormat &&
       other.mirror == mirror &&
+      other.squareSize == squareSize &&
+      listEquals(other.squareOverlay, squareOverlay) &&
       other.microphoneId == microphoneId;
 
   @override
@@ -101,6 +134,8 @@ class CameraDesktopSettings {
     fixedFrameRate,
     captureFormat,
     mirror,
+    squareSize,
+    Object.hashAll(squareOverlay ?? const []),
     microphoneId,
   );
 
@@ -108,5 +143,7 @@ class CameraDesktopSettings {
   String toString() =>
       'CameraDesktopSettings(yuv420Range: ${yuv420Range.name}, '
       'fixedFrameRate: $fixedFrameRate, captureFormat: $captureFormat, '
-      'mirror: $mirror, microphoneId: $microphoneId)';
+      'mirror: $mirror, squareSize: $squareSize, '
+      'squareOverlay: ${squareOverlay?.length} bytes, '
+      'microphoneId: $microphoneId)';
 }

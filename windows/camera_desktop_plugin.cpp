@@ -534,6 +534,24 @@ void CameraDesktopPlugin::HandleInitialize(
   auto mirror_it = args.find(flutter::EncodableValue("mirror"));
   const bool* mirror =
       mirror_it == args.end() ? nullptr : std::get_if<bool>(&mirror_it->second);
+  // CameraDesktopSettings.squareSize and squareOverlay.
+  int64_t square_size = 0;
+  auto size_it = args.find(flutter::EncodableValue("squareSize"));
+  if (size_it != args.end() && !size_it->second.IsNull()) {
+    square_size = size_it->second.LongValue();
+    if (!square_crop::IsValidSize(square_size)) {
+      result->Error("invalid_args", "squareSize must be positive and even");
+      return;
+    }
+  }
+  std::vector<uint8_t> square_overlay;
+  auto overlay_it = args.find(flutter::EncodableValue("squareOverlay"));
+  if (square_size > 0 && overlay_it != args.end()) {
+    if (const auto* bytes =
+            std::get_if<std::vector<uint8_t>>(&overlay_it->second)) {
+      square_overlay = *bytes;
+    }
+  }
   // CameraDesktopSettings.microphoneId: exactly this microphone, or fail.
   const char* microphone_id = string_arg("microphoneId");
   // CameraDesktopSettings.captureFormat: exactly this format, or fail.
@@ -553,6 +571,7 @@ void CameraDesktopPlugin::HandleInitialize(
                      fixed_frame_rate != nullptr && *fixed_frame_rate,
                      has_format ? &format_request : nullptr,
                      mirror == nullptr || *mirror,
+                     static_cast<int>(square_size), std::move(square_overlay),
                      microphone_id ? Utf8ToWide(microphone_id)
                                    : std::wstring());
 }

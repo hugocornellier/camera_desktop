@@ -1,7 +1,9 @@
 #include "record_handler.h"
 
 #include <glib/gstdio.h>
+#include <gst/video/video.h>
 
+#include <algorithm>
 #include <cstdio>
 
 // H-5: Maximum recording queue size.
@@ -89,9 +91,10 @@ std::string RecordHandler::DetectAudioEncoder() {
 }
 
 bool RecordHandler::Setup(GstElement* pipeline, GstElement* tee,
-                          int /*width*/, int /*height*/, int /*fps*/,
+                          int width, int height, int /*fps*/,
                           int video_bitrate, int audio_bitrate,
                           bool enable_audio,
+                          const square_crop::Config& square,
                           const microphones::Microphone* microphone,
                           GError** error) {
   encoder_name_ = DetectEncoder();
@@ -117,11 +120,21 @@ bool RecordHandler::Setup(GstElement* pipeline, GstElement* tee,
     return false;
   }
 
+  if (square.size > 0 && !HasFactory("videocrop")) {
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                "Failed to create recording pipeline elements: videocrop is "
+                "missing. Install gstreamer1.0-plugins-good.");
+    return false;
+  }
+
   setup_pipeline_ = pipeline;
   setup_tee_ = tee;
   video_bitrate_ = video_bitrate;
   audio_bitrate_ = audio_bitrate;
   enable_audio_ = enable_audio;
+  width_ = width;
+  height_ = height;
+  square_ = square;
   has_microphone_ = microphone != nullptr;
   microphone_ = microphone ? *microphone : microphones::Microphone();
   return true;
@@ -133,6 +146,62 @@ GstElement* RecordHandler::Add(const char* factory, const char* name) {
   gst_bin_add(GST_BIN(pipeline_), element);
   elements_.push_back(element);
   return element;
+}
+
+GstPadProbeReturn RecordHandler::OnSquareFrame(GstPad* /*pad*/,
+                                               GstPadProbeInfo* info,
+                                               gpointer user_data) {
+  const auto* square = static_cast<const square_crop::Config*>(user_data);
+  // A copy when the preview shares the buffer.
+  GstBuffer* buffer = gst_buffer_make_writable(GST_PAD_PROBE_INFO_BUFFER(info));
+  GST_PAD_PROBE_INFO_DATA(info) = buffer;
+  GstVideoInfo video;
+  gst_video_info_set_format(&video, GST_VIDEO_FORMAT_RGBA,
+                            static_cast<guint>(square->size),
+                            static_cast<guint>(square->size));
+  GstVideoFrame frame;
+  if (!gst_video_frame_map(&frame, &video, buffer, GST_MAP_READWRITE)) {
+    // Never record what the overlay should cover.
+    return GST_PAD_PROBE_DROP;
+  }
+  square_crop::DrawOverlay(
+      *square->overlay, square->size,
+      static_cast<uint8_t*>(GST_VIDEO_FRAME_PLANE_DATA(&frame, 0)),
+      static_cast<size_t>(GST_VIDEO_FRAME_PLANE_STRIDE(&frame, 0)));
+  gst_video_frame_unmap(&frame);
+  return GST_PAD_PROBE_OK;
+}
+
+GstElement* RecordHandler::AddSquareCrop(GstElement* from) {
+  GstElement* crop = Add("videocrop", "rec_crop");
+  GstElement* scale = Add("videoscale", "rec_scale");
+  GstElement* filter = Add("capsfilter", "rec_square_caps");
+  if (!crop || !scale || !filter) return nullptr;
+
+  const int side = std::min(width_, height_);
+  const int left = (width_ - side) / 2;
+  const int top = (height_ - side) / 2;
+  g_object_set(crop, "left", left, "right", width_ - side - left, "top", top,
+               "bottom", height_ - side - top, nullptr);
+  g_object_set(scale, "method", 3 /* lanczos */, "add-borders", FALSE,
+               nullptr);
+  GstCaps* caps = gst_caps_new_simple(
+      "video/x-raw", "format", G_TYPE_STRING, "RGBA", "width", G_TYPE_INT,
+      square_.size, "height", G_TYPE_INT, square_.size, "pixel-aspect-ratio",
+      GST_TYPE_FRACTION, 1, 1, nullptr);
+  g_object_set(filter, "caps", caps, nullptr);
+  gst_caps_unref(caps);
+
+  if (square_.overlay) {
+    GstPad* pad = gst_element_get_static_pad(filter, "src");
+    gst_pad_add_probe(
+        pad, GST_PAD_PROBE_TYPE_BUFFER, RecordHandler::OnSquareFrame,
+        new square_crop::Config(square_),
+        [](gpointer p) { delete static_cast<square_crop::Config*>(p); });
+    gst_object_unref(pad);
+  }
+  return gst_element_link_many(from, crop, scale, filter, nullptr) ? filter
+                                                                   : nullptr;
 }
 
 bool RecordHandler::BuildVideoBranch(const std::string& output_path,
@@ -185,8 +254,9 @@ bool RecordHandler::BuildVideoBranch(const std::string& output_path,
   g_object_set(filesink_, "location", output_path.c_str(), "async", FALSE,
                nullptr);
 
-  if (!gst_element_link_many(queue_, convert, encoder_, parse, muxer_,
-                             filesink_, nullptr)) {
+  GstElement* frames = square_.size > 0 ? AddSquareCrop(queue_) : queue_;
+  if (!frames || !gst_element_link_many(frames, convert, encoder_, parse,
+                                        muxer_, filesink_, nullptr)) {
     g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
                 "Failed to link recording pipeline elements");
     return false;

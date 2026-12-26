@@ -5,9 +5,40 @@
 #include <gst/video/video.h>
 
 #include <cstdio>
+#include <vector>
+
+// The square picture of an RGBA |sample|, or null.
+static GstSample* CropToSquare(GstSample* sample,
+                               const square_crop::Config& square) {
+  GstVideoInfo info;
+  GstVideoFrame frame;
+  GstCaps* caps = gst_sample_get_caps(sample);
+  if (!caps || !gst_video_info_from_caps(&info, caps) ||
+      !gst_video_frame_map(&frame, &info, gst_sample_get_buffer(sample),
+                           GST_MAP_READ)) {
+    return nullptr;
+  }
+  square_crop::SquareCrop crop(square);
+  const std::vector<uint8_t>& pixels = crop.Crop(
+      static_cast<const uint8_t*>(GST_VIDEO_FRAME_PLANE_DATA(&frame, 0)),
+      GST_VIDEO_FRAME_WIDTH(&frame), GST_VIDEO_FRAME_HEIGHT(&frame),
+      static_cast<size_t>(GST_VIDEO_FRAME_PLANE_STRIDE(&frame, 0)));
+  GstBuffer* buffer = gst_buffer_new_allocate(nullptr, pixels.size(), nullptr);
+  gst_buffer_fill(buffer, 0, pixels.data(), pixels.size());
+  gst_video_frame_unmap(&frame);
+
+  GstCaps* square_caps = gst_caps_copy(caps);
+  gst_caps_set_simple(square_caps, "width", G_TYPE_INT, square.size, "height",
+                      G_TYPE_INT, square.size, nullptr);
+  GstSample* cropped = gst_sample_new(buffer, square_caps, nullptr, nullptr);
+  gst_caps_unref(square_caps);
+  gst_buffer_unref(buffer);
+  return cropped;
+}
 
 bool PhotoHandler::TakePicture(GstElement* appsink,
                                const std::string& output_path,
+                               const square_crop::Config& square,
                                GError** error) {
   if (!appsink) {
     g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
@@ -23,6 +54,17 @@ bool PhotoHandler::TakePicture(GstElement* appsink,
     g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
                 "No frame available for capture");
     return false;
+  }
+
+  if (square.size > 0) {
+    GstSample* cropped = CropToSquare(sample, square);
+    gst_sample_unref(sample);
+    if (!cropped) {
+      g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                  "Failed to crop the frame to a square");
+      return false;
+    }
+    sample = cropped;
   }
 
   // Convert the RGBA sample to JPEG.

@@ -279,10 +279,22 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
             }
             captureFormat = request
         }
+        var squareCrop: SquareCrop?
+        if let size = args?["squareSize"] as? Int {
+            let overlay = (args?["squareOverlay"] as? FlutterStandardTypedData)?.data
+            guard let crop = SquareCrop(size: size, overlay: overlay) else {
+                result(FlutterError(code: "invalid_args",
+                                    message: "squareSize must be positive and even (\(size)), squareOverlay a picture",
+                                    details: nil))
+                return
+            }
+            squareCrop = crop
+        }
         session.initialize(pixelFormat: pixelFormat,
                            fixedFrameRate: args?["fixedFrameRate"] as? Bool ?? false,
                            captureFormat: captureFormat,
                            mirror: args?["mirror"] as? Bool ?? true,
+                           squareCrop: squareCrop,
                            microphoneId: args?["microphoneId"] as? String,
                            result: result)
     }

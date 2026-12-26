@@ -27,6 +27,7 @@
 #include "mirror_transform.h"
 #include "pixel_utils.h"
 #include "record_handler.h"
+#include "square_recorder.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -68,6 +69,8 @@ class Camera : public std::enable_shared_from_this<Camera> {
   // session's pixel format. |fixed_frame_rate| asks the camera to hold its
   // frame rate in dim light (see HoldFrameRate). |mirror| is
   // CameraDesktopSettings.mirror: whether frames start out mirrored.
+  // |square_size| and |square_overlay| (an encoded picture, or empty) are
+  // CameraDesktopSettings.squareSize and squareOverlay; 0 keeps whole frames.
   // |microphone_id| is CameraDesktopSettings.microphoneId, or empty for the
   // system's default microphone.
   void Initialize(
@@ -76,7 +79,8 @@ class Camera : public std::enable_shared_from_this<Camera> {
           pixel_utils::StreamFormat::kBgra,
       bool fixed_frame_rate = false,
       const capture_format::Request* format_request = nullptr,
-      bool mirror = true,
+      bool mirror = true, int square_size = 0,
+      std::vector<uint8_t> square_overlay = {},
       const std::wstring& microphone_id = std::wstring());
 
   // Turns horizontal mirroring of the camera's frames on or off while it
@@ -127,6 +131,12 @@ class Camera : public std::enable_shared_from_this<Camera> {
   // Adds a MirrorTransform capture source effect to every video stream the
   // preview and record sinks read, so all of them get mirrored frames.
   HRESULT AddMirrorEffects(IMFCaptureSource* source);
+
+  // Square recordings (see SquareRecorder).
+  void StartSquareRecording();
+  void StopSquareRecording(std::shared_ptr<SquareRecorder> recorder);
+  std::shared_ptr<SquareRecorder> CurrentSquareRecorder();
+  std::shared_ptr<SquareRecorder> TakeSquareRecorder();
 
   void CompleteInit(bool success, const std::string& error,
                     int width = 0, int height = 0,
@@ -213,6 +223,13 @@ class Camera : public std::enable_shared_from_this<Camera> {
   std::wstring                   current_record_path_;
   std::atomic<bool>              is_recording_{false};
   int                            active_record_bitrate_ = 0;
+
+  // ── Square pictures and recordings ──────────────────────────────────────
+  // Set by Initialize before the engine is created.
+  square_crop::Config             square_;
+  std::vector<uint8_t>            square_overlay_data_;
+  std::mutex                      square_recorder_mutex_;
+  std::shared_ptr<SquareRecorder> square_recorder_;
 
   // ── Preview / frame state ───────────────────────────────────────────────
   std::atomic<bool> first_frame_received_{false};

@@ -14,6 +14,7 @@ list(APPEND PLUGIN_SOURCES
   "microphones.cc"
   "photo_handler.cc"
   "record_handler.cc"
+  "square_overlay.cc"
   "image_stream_ffi.cc"
   "pipewire_portal.cc"
 )

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:camera/camera.dart';
 import 'package:camera_desktop/camera_desktop.dart';
@@ -9,6 +10,7 @@ import 'package:camera_platform_interface/camera_platform_interface.dart';
 import 'package:flutter/material.dart';
 import 'package:media_kit/media_kit.dart';
 
+import 'capture_shape.dart';
 import 'gallery_page.dart';
 import 'photo_viewer_page.dart';
 import 'recent_media.dart';
@@ -27,6 +29,7 @@ class CameraExampleApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'Camera Desktop Example',
+      debugShowCheckedModeBanner: false,
       // Workaround for an upstream Flutter Linux freeze (flutter/flutter#153560,
       // still open): the GTK/AT-SPI accessibility bridge blocks the UI thread on
       // a synchronous D-Bus call while walking the semantics tree when an
@@ -42,6 +45,17 @@ class CameraExampleApp extends StatelessWidget {
 }
 
 enum CaptureMode { photo, video }
+
+/// The side of square captures, whatever the camera's resolution.
+const int kSquareSize = 480;
+
+const List<({Color value, String label})> kShapeColorOptions = [
+  (value: Colors.black, label: 'Black'),
+  (value: Colors.white, label: 'White'),
+  (value: Colors.red, label: 'Red'),
+  (value: Colors.green, label: 'Green'),
+  (value: Colors.blue, label: 'Blue'),
+];
 
 const List<int> kFpsOptions = [15, 24, 30, 60];
 
@@ -89,6 +103,9 @@ class _CameraExamplePageState extends State<CameraExamplePage> {
   int _videoBitrate = 5000000;
   int _audioBitrate = 128000;
   bool _enableAudio = true;
+  CaptureShape _shape = CaptureShape.off;
+  Color _shapeColor = Colors.black;
+  Uint8List? _overlay;
   // The microphones the settings list, and the one to record with (null for
   // the system's default).
   List<CameraDesktopMicrophone> _microphones = [];
@@ -141,12 +158,18 @@ class _CameraExamplePageState extends State<CameraExamplePage> {
   }
 
   Future<void> _createAndInitController() async {
+    _overlay = await _shape.overlay(kSquareSize, _shapeColor);
     final camera = _cameras[_selectedCameraIndex];
     final platform = CameraPlatform.instance;
     if (platform is CameraDesktopPlugin) {
+      // Read when the camera is initialized.
       platform.setCameraSettings(
         camera,
-        CameraDesktopSettings(microphoneId: _microphone?.id),
+        CameraDesktopSettings(
+          squareSize: _shape == CaptureShape.off ? null : kSquareSize,
+          squareOverlay: _overlay,
+          microphoneId: _microphone?.id,
+        ),
       );
     }
     final controller = CameraController(
@@ -337,22 +360,20 @@ class _CameraExamplePageState extends State<CameraExamplePage> {
           ),
         ],
       ),
-      body: Column(
+      body: Row(
         children: [
-          Expanded(child: _buildPreview()),
+          Expanded(
+            child: Column(
+              children: [
+                Expanded(child: _buildPreview()),
+                if (_isInitialized) _buildControlBar(),
+                if (_mediaStore.isNotEmpty || _pendingVideos.isNotEmpty)
+                  _buildThumbnailStrip(),
+              ],
+            ),
+          ),
           // Also after an error, to choose something else.
           if (_showSettings && _cameras.isNotEmpty) _buildSettingsPanel(),
-          if (_isInitialized) _buildControlBar(),
-          if (_mediaStore.isNotEmpty || _pendingVideos.isNotEmpty)
-            _buildThumbnailStrip(),
-          if (_errorMessage != null && !_isInitialized)
-            Padding(
-              padding: const EdgeInsets.all(8.0),
-              child: Text(
-                _errorMessage!,
-                style: const TextStyle(color: Colors.red),
-              ),
-            ),
         ],
       ),
     );
@@ -367,7 +388,11 @@ class _CameraExamplePageState extends State<CameraExamplePage> {
     }
     return Stack(
       children: [
-        Center(child: CameraPreview(_controller!)),
+        Center(
+          child: _shape == CaptureShape.off
+              ? CameraPreview(_controller!)
+              : _SquarePreview(_controller!, _overlay),
+        ),
         if (_isRecording)
           Positioned(
             top: 16,
@@ -420,128 +445,134 @@ class _CameraExamplePageState extends State<CameraExamplePage> {
     };
   }
 
+  /// Settings recreate the camera, so they wait for what it is doing.
+  bool get _settingsLocked =>
+      _isReinitializing || _isRecording || _isStoppingRecording;
+
+  void _changeSetting(VoidCallback change) {
+    setState(change);
+    _reinitCamera();
+  }
+
   Widget _buildSettingsPanel() {
-    final theme = Theme.of(context);
+    final colors = Theme.of(context).colorScheme;
     return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      width: 320,
       decoration: BoxDecoration(
-        color: theme.colorScheme.surfaceContainerHighest,
-        border: Border(
-          top: BorderSide(color: theme.colorScheme.outlineVariant),
-        ),
+        color: colors.surfaceContainerLow,
+        border: Border(left: BorderSide(color: colors.outlineVariant)),
       ),
-      child: Wrap(
-        spacing: 24,
-        runSpacing: 12,
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
         children: [
+          _buildSectionTitle('Camera'),
           if (_cameras.length > 1)
             _buildDropdownSetting<int>(
-              label: 'Camera',
+              label: 'Device',
               value: _selectedCameraIndex,
-              items: [
-                for (var i = 0; i < _cameras.length; i++)
-                  DropdownMenuItem(value: i, child: Text(_cameras[i].name)),
-              ],
-              onChanged: (v) {
-                if (v == null || v == _selectedCameraIndex) return;
-                setState(() => _selectedCameraIndex = v);
-                _reinitCamera();
+              options: {
+                for (final (i, camera) in _cameras.indexed)
+                  // Without the device ID at the end.
+                  i: camera.name.replaceFirst(RegExp(r' \([^()]*\)$'), ''),
               },
+              onChanged: (v) => _selectedCameraIndex = v,
             ),
           _buildDropdownSetting<ResolutionPreset>(
             label: 'Resolution',
             value: _resolutionPreset,
-            items: ResolutionPreset.values
-                .map(
-                  (p) => DropdownMenuItem(
-                    value: p,
-                    child: Text(_resolutionLabel(p)),
-                  ),
-                )
-                .toList(),
-            onChanged: (v) {
-              if (v == null || v == _resolutionPreset) return;
-              setState(() => _resolutionPreset = v);
-              _reinitCamera();
+            options: {
+              for (final p in ResolutionPreset.values) p: _resolutionLabel(p),
             },
+            onChanged: (v) => _resolutionPreset = v,
           ),
           _buildDropdownSetting<int>(
-            label: 'FPS',
+            label: 'Frame rate',
             value: _fps,
-            items: kFpsOptions
-                .map((f) => DropdownMenuItem(value: f, child: Text('$f fps')))
-                .toList(),
-            onChanged: (v) {
-              if (v == null || v == _fps) return;
-              setState(() => _fps = v);
-              _reinitCamera();
-            },
+            options: {for (final f in kFpsOptions) f: '$f fps'},
+            onChanged: (v) => _fps = v,
           ),
+          _buildSectionTitle('Recording'),
           _buildDropdownSetting<int>(
-            label: 'Video Bitrate',
+            label: 'Video bitrate',
             value: _videoBitrate,
-            items: kVideoBitrateOptions
-                .map(
-                  (o) => DropdownMenuItem(value: o.value, child: Text(o.label)),
-                )
-                .toList(),
-            onChanged: (v) {
-              if (v == null || v == _videoBitrate) return;
-              setState(() => _videoBitrate = v);
-              _reinitCamera();
-            },
+            options: {for (final o in kVideoBitrateOptions) o.value: o.label},
+            onChanged: (v) => _videoBitrate = v,
           ),
-          _buildDropdownSetting<int>(
-            label: 'Audio Bitrate',
-            value: _audioBitrate,
-            items: kAudioBitrateOptions
-                .map(
-                  (o) => DropdownMenuItem(value: o.value, child: Text(o.label)),
-                )
-                .toList(),
-            onChanged: (v) {
-              if (v == null || v == _audioBitrate) return;
-              setState(() => _audioBitrate = v);
-              _reinitCamera();
-            },
-          ),
-          _buildSwitchSetting(
+          _buildSetting(
             label: 'Audio',
-            value: _enableAudio,
-            onChanged: (v) {
-              setState(() => _enableAudio = v);
-              _reinitCamera();
-            },
+            child: Align(
+              alignment: Alignment.centerRight,
+              child: Switch(
+                value: _enableAudio,
+                onChanged: _settingsLocked
+                    ? null
+                    : (v) => _changeSetting(() => _enableAudio = v),
+              ),
+            ),
           ),
-          if (_enableAudio)
+          if (_enableAudio) ...[
             _buildDropdownSetting<String?>(
               label: 'Microphone',
               value: _microphone?.id,
-              items: [
-                const DropdownMenuItem(child: Text('System default')),
+              options: {
+                null: 'System default',
                 for (final m in _microphones)
-                  DropdownMenuItem(
-                    value: m.id,
-                    child: Text(m.isDefault ? '${m.name} (default)' : m.name),
-                  ),
+                  m.id: m.isDefault ? '${m.name} (default)' : m.name,
                 if (_microphone case final chosen?
                     when !_microphones.any((m) => m.id == chosen.id))
-                  DropdownMenuItem(
-                    value: chosen.id,
-                    child: Text('${chosen.name} (not connected)'),
-                  ),
-              ],
-              onChanged: (id) {
-                if (id == _microphone?.id) return;
-                setState(() {
-                  _microphone = id == null
-                      ? null
-                      : _microphones.firstWhere((m) => m.id == id);
-                });
-                _reinitCamera();
+                  chosen.id: '${chosen.name} (not connected)',
               },
+              onChanged: (id) => _microphone = id == null
+                  ? null
+                  : _microphones.firstWhere((m) => m.id == id),
             ),
+            _buildDropdownSetting<int>(
+              label: 'Audio bitrate',
+              value: _audioBitrate,
+              options: {for (final o in kAudioBitrateOptions) o.value: o.label},
+              onChanged: (v) => _audioBitrate = v,
+            ),
+          ],
+          _buildSectionTitle('Shape'),
+          _buildShapeSetting(),
+          if (_shape.hasOverlay)
+            _buildSetting(label: 'Color', child: _buildColorDots()),
+          if (_shape != CaptureShape.off)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(
+                'Photos and videos are saved as '
+                '$kSquareSize\u00d7$kSquareSize, with the shape in the file.',
+                style: Theme.of(
+                  context,
+                ).textTheme.bodySmall?.copyWith(color: colors.onSurfaceVariant),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSectionTitle(String title) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(top: 16, bottom: 4),
+      child: Text(
+        title,
+        style: theme.textTheme.titleSmall?.copyWith(
+          color: theme.colorScheme.primary,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSetting({required String label, required Widget child}) {
+    return SizedBox(
+      height: 44,
+      child: Row(
+        children: [
+          SizedBox(width: 96, child: Text(label)),
+          Expanded(child: child),
         ],
       ),
     );
@@ -550,44 +581,106 @@ class _CameraExamplePageState extends State<CameraExamplePage> {
   Widget _buildDropdownSetting<T>({
     required String label,
     required T value,
-    required List<DropdownMenuItem<T>> items,
-    required ValueChanged<T?> onChanged,
+    required Map<T, String> options,
+    required ValueChanged<T> onChanged,
   }) {
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Text(
-          '$label: ',
-          style: Theme.of(
-            context,
-          ).textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w500),
+    final theme = Theme.of(context);
+    return _buildSetting(
+      label: label,
+      child: Container(
+        height: 36,
+        padding: const EdgeInsets.only(left: 12, right: 4),
+        decoration: BoxDecoration(
+          color: theme.colorScheme.surfaceContainerHighest,
+          borderRadius: BorderRadius.circular(8),
         ),
-        DropdownButton<T>(
+        child: DropdownButton<T>(
           value: value,
-          items: items,
-          onChanged: _isReinitializing ? null : onChanged,
+          isExpanded: true,
           underline: const SizedBox.shrink(),
-          isDense: true,
+          borderRadius: BorderRadius.circular(8),
+          style: theme.textTheme.bodyMedium,
+          items: [
+            for (final MapEntry(:key, value: text) in options.entries)
+              DropdownMenuItem(
+                value: key,
+                child: Text(text, overflow: TextOverflow.ellipsis),
+              ),
+          ],
+          onChanged: _settingsLocked
+              ? null
+              : (v) {
+                  if (v == value) return;
+                  // Null is a choice when T is nullable.
+                  _changeSetting(() => onChanged(v as T));
+                },
         ),
-      ],
+      ),
     );
   }
 
-  Widget _buildSwitchSetting({
-    required String label,
-    required bool value,
-    required ValueChanged<bool> onChanged,
-  }) {
+  Widget _buildShapeSetting() {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: SegmentedButton<CaptureShape>(
+        showSelectedIcon: false,
+        segments: [
+          for (final shape in CaptureShape.values)
+            ButtonSegment(
+              value: shape,
+              icon: Icon(switch (shape) {
+                CaptureShape.off => Icons.block,
+                CaptureShape.square => Icons.crop_square,
+                CaptureShape.circle => Icons.circle_outlined,
+                CaptureShape.star => Icons.star_border,
+              }),
+              tooltip: shape.label,
+            ),
+        ],
+        selected: {_shape},
+        onSelectionChanged: _settingsLocked
+            ? null
+            : (v) => _changeSetting(() => _shape = v.first),
+      ),
+    );
+  }
+
+  Widget _buildColorDots() {
+    final colors = Theme.of(context).colorScheme;
     return Row(
-      mainAxisSize: MainAxisSize.min,
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
       children: [
-        Text(
-          '$label: ',
-          style: Theme.of(
-            context,
-          ).textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w500),
-        ),
-        Switch(value: value, onChanged: _isReinitializing ? null : onChanged),
+        for (final o in kShapeColorOptions)
+          Tooltip(
+            message: o.label,
+            child: InkWell(
+              customBorder: const CircleBorder(),
+              onTap: _settingsLocked || o.value == _shapeColor
+                  ? null
+                  : () => _changeSetting(() => _shapeColor = o.value),
+              child: Container(
+                width: 32,
+                height: 32,
+                padding: const EdgeInsets.all(3),
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  border: Border.all(
+                    width: 2,
+                    color: o.value == _shapeColor
+                        ? colors.primary
+                        : Colors.transparent,
+                  ),
+                ),
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: o.value,
+                    shape: BoxShape.circle,
+                    border: Border.all(color: colors.outlineVariant),
+                  ),
+                ),
+              ),
+            ),
+          ),
       ],
     );
   }
@@ -595,28 +688,30 @@ class _CameraExamplePageState extends State<CameraExamplePage> {
   Widget _buildControlBar() {
     return Container(
       padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 16),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          SegmentedButton<CaptureMode>(
-            segments: const [
-              ButtonSegment(
-                value: CaptureMode.photo,
-                icon: Icon(Icons.camera_alt),
-              ),
-              ButtonSegment(
-                value: CaptureMode.video,
-                icon: Icon(Icons.videocam),
-              ),
-            ],
-            selected: {_mode},
-            onSelectionChanged: _isRecording
-                ? null
-                : (selection) => setState(() => _mode = selection.first),
-          ),
-          const SizedBox(width: 24),
-          _buildCaptureButton(),
-        ],
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Row(
+          children: [
+            SegmentedButton<CaptureMode>(
+              segments: const [
+                ButtonSegment(
+                  value: CaptureMode.photo,
+                  icon: Icon(Icons.camera_alt),
+                ),
+                ButtonSegment(
+                  value: CaptureMode.video,
+                  icon: Icon(Icons.videocam),
+                ),
+              ],
+              selected: {_mode},
+              onSelectionChanged: _isRecording
+                  ? null
+                  : (selection) => setState(() => _mode = selection.first),
+            ),
+            const SizedBox(width: 24),
+            _buildCaptureButton(),
+          ],
+        ),
       ),
     );
   }
@@ -783,6 +878,36 @@ class _CameraExamplePageState extends State<CameraExamplePage> {
         height: 64,
         color: Colors.grey.shade300,
         child: const Icon(Icons.broken_image, size: 20),
+      ),
+    );
+  }
+}
+
+/// The center square of the preview under [overlay]: what is captured.
+class _SquarePreview extends StatelessWidget {
+  const _SquarePreview(this.controller, this.overlay);
+
+  final CameraController controller;
+  final Uint8List? overlay;
+
+  @override
+  Widget build(BuildContext context) {
+    return AspectRatio(
+      aspectRatio: 1,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          FittedBox(
+            fit: BoxFit.cover,
+            clipBehavior: Clip.hardEdge,
+            child: SizedBox.fromSize(
+              size: controller.value.previewSize,
+              child: controller.buildPreview(),
+            ),
+          ),
+          if (overlay case final overlay?)
+            Image.memory(overlay, fit: BoxFit.fill),
+        ],
       ),
     );
   }

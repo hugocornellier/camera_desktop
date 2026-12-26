@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstring>
 #include <sstream>
+#include <utility>
 
 #include "capture_formats.h"
 #include "fake_camera_source.h"
@@ -19,6 +20,7 @@
 #include "microphones.h"
 #include "photo_handler.h"
 #include "pixel_utils.h"
+#include "square_overlay.h"
 
 // ============================================================================
 // COM callbacks
@@ -359,9 +361,10 @@ HRESULT Camera::CreateCaptureEngine() {
   DebugLog("init-timing: +" + std::to_string(InitElapsedMs()) +
            "ms after D3D11 device setup");
 
-  // Video-only flag.
+  // Video-only flag. Square recordings open the microphone themselves.
+  const bool engine_audio = config_.enable_audio && square_.size == 0;
   attrs->SetUINT32(MF_CAPTURE_ENGINE_USE_VIDEO_DEVICE_ONLY,
-                   config_.enable_audio ? FALSE : TRUE);
+                   engine_audio ? FALSE : TRUE);
 
   // Video device source.
   ComPtr<IMFAttributes> vid_attrs;
@@ -398,7 +401,7 @@ HRESULT Camera::CreateCaptureEngine() {
 
   // Audio device source, best-effort (non-fatal) unless one was chosen.
   ComPtr<IMFMediaSource> audio_source;
-  if (config_.enable_audio) {
+  if (engine_audio) {
     // The default device: the first enumerated one can be a virtual one that records silence.
     // The endpoint ID and role attributes must not be combined.
     ComPtr<IMFAttributes> aud_attrs;
@@ -790,6 +793,7 @@ void Camera::Initialize(
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result,
     pixel_utils::StreamFormat stream_format, bool fixed_frame_rate,
     const capture_format::Request* format_request, bool mirror,
+    int square_size, std::vector<uint8_t> square_overlay,
     const std::wstring& microphone_id) {
   {
     std::lock_guard<std::mutex> lk(state_mutex_);
@@ -807,6 +811,9 @@ void Camera::Initialize(
   stream_format_.store(stream_format);
   fixed_frame_rate_requested_.store(fixed_frame_rate);
   mirrored_.store(mirror);
+  square_ = square_crop::Config();
+  square_.size = square_size;
+  square_overlay_data_ = std::move(square_overlay);
 
   {
     std::lock_guard<std::mutex> lk(pending_mutex_);
@@ -818,6 +825,18 @@ void Camera::Initialize(
   std::shared_ptr<Camera> self = shared_from_this();
   std::thread([self]() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+    if (!self->square_overlay_data_.empty()) {
+      self->square_.overlay =
+          DecodeSquareOverlay(self->square_overlay_data_, self->square_.size);
+      self->square_overlay_data_.clear();
+      if (!self->square_.overlay) {
+        self->CompleteInit(false, "squareOverlay is not a picture", 0, 0,
+                           "invalid_args");
+        CoUninitialize();
+        return;
+      }
+    }
 
     HRESULT hr = self->CreateCaptureEngine();
     if (FAILED(hr)) {
@@ -1111,6 +1130,15 @@ void Camera::OnPreviewSample(IMFSample* sample) {
     std::memcpy(latest_frame_.data(), data, packed_len);
   }
 
+  // Square recordings are made from these frames.
+  if (auto recorder = CurrentSquareRecorder()) {
+    LONGLONG sample_time = 0;
+    if (FAILED(sample->GetSampleTime(&sample_time))) {
+      sample_time = MFGetSystemTime();
+    }
+    recorder->AddFrame(data, cur_w, cur_h, sample_time);
+  }
+
   // Image stream gets the native ARGB32 bytes (BGRA in memory, matching the
   // reported ImageFormatGroup.bgra8888); the frame is then swapped in place to
   // the RGBA that Flutter's pixel buffer texture expects. PostImageStreamFrame
@@ -1259,10 +1287,16 @@ void Camera::TakePicture(
   auto* raw_result = result.release();
   const int camera_id = camera_id_;
   std::thread([camera_id, frame_copy = std::move(frame_copy), width, height,
-               raw_result]() mutable {
+               square = square_, raw_result]() mutable {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
         async_result(raw_result);
+
+    if (square.size > 0) {
+      frame_copy = square_crop::SquareCrop(square).Crop(
+          frame_copy.data(), width, height, static_cast<size_t>(width) * 4);
+      width = height = square.size;
+    }
 
     // The frame is a preview frame, so it is mirrored exactly when the
     // preview is (the capture source effect did it).
@@ -1303,6 +1337,23 @@ void Camera::StartVideoRecording(
     return;
   }
 
+  // Unplugged since initialize: fail instead of recording without sound.
+  if (!microphone_id_.empty() && !microphones::IsAvailable(microphone_id_)) {
+    result->Error("microphone_unavailable",
+                  "The microphone " + WstrToUtf8(microphone_id_) + " is gone");
+    return;
+  }
+
+  if (square_.size > 0) {
+    is_recording_ = true;
+    {
+      std::lock_guard<std::mutex> lk(pending_mutex_);
+      pending_start_record_ = std::move(result);
+    }
+    StartSquareRecording();
+    return;
+  }
+
   if (!record_handler_) {
     record_handler_ = std::make_unique<RecordHandler>();
   } else if (!record_handler_->CanStart()) {
@@ -1313,13 +1364,6 @@ void Camera::StartVideoRecording(
 
   if (!capture_engine_ || !base_capture_media_type_) {
     result->Error("not_initialized", "Camera not fully initialized");
-    return;
-  }
-
-  // Unplugged since initialize: fail instead of recording without sound.
-  if (!microphone_id_.empty() && !microphones::IsAvailable(microphone_id_)) {
-    result->Error("microphone_unavailable",
-                  "The microphone " + WstrToUtf8(microphone_id_) + " is gone");
     return;
   }
 
@@ -1385,6 +1429,19 @@ void Camera::StopVideoRecording(
     result->Error("not_recording", "No recording in progress");
     return;
   }
+  if (square_.size > 0) {
+    std::shared_ptr<SquareRecorder> recorder = TakeSquareRecorder();
+    if (!recorder) {
+      result->Error("not_recording", "Recording cannot be stopped");
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lk(pending_mutex_);
+      pending_stop_record_ = std::move(result);
+    }
+    StopSquareRecording(std::move(recorder));
+    return;
+  }
   if (record_handler_ && !record_handler_->CanStop()) {
     DebugLog("StopVideoRecording: rejected, record_handler cannot stop");
     result->Error("not_recording", "Recording cannot be stopped");
@@ -1410,6 +1467,109 @@ void Camera::StopVideoRecording(
     }
     if (r) r->Error("recording_failed", "Failed to stop recording");
   }
+}
+
+std::shared_ptr<SquareRecorder> Camera::CurrentSquareRecorder() {
+  std::lock_guard<std::mutex> lk(square_recorder_mutex_);
+  return square_recorder_;
+}
+
+std::shared_ptr<SquareRecorder> Camera::TakeSquareRecorder() {
+  std::lock_guard<std::mutex> lk(square_recorder_mutex_);
+  return std::exchange(square_recorder_, nullptr);
+}
+
+// On its own thread: opening the microphone can take a while.
+void Camera::StartSquareRecording() {
+  SquareRecorder::Options options;
+  WCHAR temp_dir[MAX_PATH];
+  GetTempPathW(MAX_PATH, temp_dir);
+  std::wostringstream ss;
+  ss << temp_dir << L"camera_desktop_video_"
+     << std::chrono::steady_clock::now().time_since_epoch().count() << L".mp4";
+  options.path = ss.str();
+  options.square = square_;
+  options.fps = config_.target_fps > 0 ? config_.target_fps
+                                       : (record_fps_ > 0 ? record_fps_ : 30);
+  options.video_bitrate =
+      config_.target_bitrate > 0
+          ? config_.target_bitrate
+          : ComputeDefaultBitrate(square_.size, square_.size, options.fps);
+  options.enable_audio = config_.enable_audio;
+  options.microphone_id = microphone_id_;
+  options.audio_bitrate = config_.audio_bitrate;
+  // Weak: the camera owns the recorder.
+  options.on_microphone_lost = [weak = weak_from_this()](HRESULT hr) {
+    if (auto camera = weak.lock()) {
+      camera->SendError(
+          "The microphone stopped, the recording goes on without sound: " +
+          HrToString(hr));
+    }
+  };
+
+  std::shared_ptr<Camera> self = shared_from_this();
+  std::thread([self, options = std::move(options)]() mutable {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    auto recorder = std::make_shared<SquareRecorder>(std::move(options));
+    const HRESULT hr = recorder->Start();
+    DebugLog("StartSquareRecording: " + HrToString(hr));
+    if (SUCCEEDED(hr)) {
+      std::lock_guard<std::mutex> lk(self->square_recorder_mutex_);
+      // DisposeInternal takes it out after leaving the running states, so a
+      // recorder is never left behind.
+      if (!self->IsDisposedOrDisposing()) self->square_recorder_ = recorder;
+    } else {
+      self->is_recording_ = false;
+    }
+    recorder.reset();
+
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> r;
+    {
+      std::lock_guard<std::mutex> lk(self->pending_mutex_);
+      r = std::move(self->pending_start_record_);
+    }
+    if (r && SUCCEEDED(hr)) {
+      r->Success(flutter::EncodableValue(nullptr));
+    } else if (r) {
+      r->Error("recording_failed", "Failed to start recording");
+    }
+    CoUninitialize();
+  }).detach();
+}
+
+// On its own thread: finishing the file waits for the encoder.
+void Camera::StopSquareRecording(std::shared_ptr<SquareRecorder> recorder) {
+  std::shared_ptr<Camera> self = shared_from_this();
+  std::thread([self, recorder = std::move(recorder)]() mutable {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const HRESULT hr = recorder->Finish();
+    const SquareRecorder::Options options = recorder->options();
+    recorder.reset();
+    self->is_recording_ = false;
+
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> r;
+    {
+      std::lock_guard<std::mutex> lk(self->pending_mutex_);
+      r = std::move(self->pending_stop_record_);
+    }
+    if (r && FAILED(hr)) {
+      r->Error("recording_failed", "Failed to stop recording");
+    } else if (r) {
+      r->Success(flutter::EncodableValue(flutter::EncodableMap{
+          {flutter::EncodableValue("path"),
+           flutter::EncodableValue(WstrToUtf8(options.path))},
+          {flutter::EncodableValue("width"),
+           flutter::EncodableValue(options.square.size)},
+          {flutter::EncodableValue("height"),
+           flutter::EncodableValue(options.square.size)},
+          {flutter::EncodableValue("fps"),
+           flutter::EncodableValue(options.fps)},
+          {flutter::EncodableValue("bitrate"),
+           flutter::EncodableValue(options.video_bitrate)},
+      }));
+    }
+    CoUninitialize();
+  }).detach();
 }
 
 // ============================================================================
@@ -1731,7 +1891,8 @@ void Camera::DisposeInternal() {
   FailAllPendingResults("Camera disposed");
 
   // Stop recording (non-finalizing, we don't care about the output file).
-  if (is_recording_.load() && capture_engine_) {
+  TakeSquareRecorder().reset();
+  if (is_recording_.load() && capture_engine_ && square_.size == 0) {
     is_recording_ = false;
     HRESULT stop_rec_hr = capture_engine_->StopRecord(FALSE, FALSE);
     if (FAILED(stop_rec_hr)) {

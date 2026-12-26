@@ -402,6 +402,8 @@ class CameraDesktopPlugin extends CameraPlatform {
     final fixedFrameRate = settings?.fixedFrameRate ?? false;
     final captureFormat = settings?.captureFormat;
     final mirror = settings?.mirror ?? true;
+    final squareSize = settings?.squareSize;
+    final squareOverlay = settings?.squareOverlay;
     final microphoneId = settings?.microphoneId;
     try {
       // Exact or fail: a request is never silently replaced by the preset.
@@ -429,6 +431,8 @@ class CameraDesktopPlugin extends CameraPlatform {
           if (fixedFrameRate) 'fixedFrameRate': true,
           if (captureFormat != null) 'captureFormat': captureFormat.toMap(),
           if (!mirror) 'mirror': false,
+          'squareSize': ?squareSize,
+          'squareOverlay': ?squareOverlay,
           'microphoneId': ?microphoneId,
         },
       );

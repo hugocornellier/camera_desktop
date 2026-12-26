@@ -222,6 +222,13 @@ jobs:
               -o "${t}_capture_format_chooser_test"
             "./${t}_capture_format_chooser_test"
           done
+          for t in linux windows; do
+            g++ -std=c++17 -Wall -Wextra -Werror -Wconversion \
+              -fsanitize=address,undefined -fno-sanitize-recover=all \
+              -I"$t" -Itest/native \
+              test/native/square_crop_test.cc -o "${t}_square_crop_test"
+            "./${t}_square_crop_test"
+          done
           g++ -std=c++17 -Wall -Wextra -Werror -Wconversion \
             -fsanitize=address,undefined -fno-sanitize-recover=all \
             -Ilinux -Itest/native \
@@ -252,7 +259,9 @@ jobs:
           cl /nologo /std:c++17 /W4 /WX /EHsc /utf-8 /Iwindows /Itest\native test\native\capture_format_chooser_test.cc /Fe:windows_capture_format_chooser_test.exe || exit /b 1
           windows_capture_format_chooser_test.exe || exit /b 1
           cl /nologo /std:c++17 /W4 /WX /EHsc /utf-8 /Iwindows /Itest\native test\native\windows_mirror_utils_test.cc /Fe:windows_mirror_utils_test.exe || exit /b 1
-          windows_mirror_utils_test.exe
+          windows_mirror_utils_test.exe || exit /b 1
+          cl /nologo /std:c++17 /W4 /WX /EHsc /utf-8 /Iwindows /Itest\native test\native\square_crop_test.cc /Fe:windows_square_crop_test.exe || exit /b 1
+          windows_square_crop_test.exe
       # /O2, as CMake builds Windows release apps and plugins.
       - name: Time the yuv420 (NV12) stream conversion
         shell: cmd

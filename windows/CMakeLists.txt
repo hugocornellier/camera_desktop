@@ -18,6 +18,8 @@ add_library(${PLUGIN_NAME} SHARED
   mirror_transform.cpp
   photo_handler.cpp
   record_handler.cpp
+  square_overlay.cpp
+  square_recorder.cpp
 )
 
 apply_standard_settings(${PLUGIN_NAME})
