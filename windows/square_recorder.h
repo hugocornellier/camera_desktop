@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 
@@ -27,6 +28,9 @@ class SquareRecorder {
     bool enable_audio = false;
     std::wstring microphone_id;  // Empty for the system's default.
     int audio_bitrate = 0;  // <= 0 for the default.
+    // Called at most once, on a Media Foundation thread, when the microphone
+    // stops during the recording. The video goes on without sound.
+    std::function<void(HRESULT)> on_microphone_lost;
   };
 
   explicit SquareRecorder(Options options);
@@ -70,6 +74,7 @@ class SquareRecorder {
   void OnMicrophoneSample(HRESULT status, DWORD flags, LONGLONG sample_time,
                           IMFSample* sample);
   HRESULT ReadMicrophone();
+  void MicrophoneLost(HRESULT hr);
   LONGLONG RecordingTime(Timeline* timeline, LONGLONG sample_time);
 
   const Options options_;

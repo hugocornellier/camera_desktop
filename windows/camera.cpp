@@ -1498,6 +1498,14 @@ void Camera::StartSquareRecording() {
   options.enable_audio = config_.enable_audio;
   options.microphone_id = microphone_id_;
   options.audio_bitrate = config_.audio_bitrate;
+  // Weak: the camera owns the recorder.
+  options.on_microphone_lost = [weak = weak_from_this()](HRESULT hr) {
+    if (auto camera = weak.lock()) {
+      camera->SendError(
+          "The microphone stopped, the recording goes on without sound: " +
+          HrToString(hr));
+    }
+  };
 
   std::shared_ptr<Camera> self = shared_from_this();
   std::thread([self, options = std::move(options)]() mutable {

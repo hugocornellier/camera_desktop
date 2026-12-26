@@ -112,8 +112,9 @@ class CameraDesktopSettings {
   /// when the microphone isn't there, and so does starting a recording when
   /// it was unplugged since. When it is unplugged during a recording,
   /// `onCameraError` reports it, and the video goes on without sound (on
-  /// Windows, the camera stops and the recording ends there). With null,
-  /// video is recorded without sound when there is no microphone.
+  /// Windows, the camera stops and the recording ends there, unless
+  /// [squareSize] is set). With null, video is recorded without sound when
+  /// there is no microphone.
   final String? microphoneId;
 
   @override

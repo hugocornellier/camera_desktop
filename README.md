@@ -217,7 +217,8 @@ plugin.setCameraSettings(
 - **Unplugged while recording:** `onCameraError` reports it. On macOS and Linux
   the video goes on without sound. On Windows the camera stops:
   `stopVideoRecording` returns the video so far, then create the camera again.
-  Windows does the same when the default microphone is unplugged.
+  Windows does the same when the default microphone is unplugged. Square
+  recordings go on without sound on Windows too.
 - **Save the `id`, show the `name`.** Ids are stable; names can repeat.
 - **Linux with ALSA alone:** no microphone is marked as the default.
 

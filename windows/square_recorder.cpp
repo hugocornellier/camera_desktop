@@ -329,7 +329,7 @@ void SquareRecorder::OnMicrophoneSample(HRESULT status, DWORD flags,
                                         IMFSample* sample) {
   if (FAILED(status) ||
       (flags & (MF_SOURCE_READERF_ERROR | MF_SOURCE_READERF_ENDOFSTREAM))) {
-    DebugLog("SquareRecorder: microphone ended " + HrToString(status));
+    MicrophoneLost(status);
     return;
   }
   if (sample) {
@@ -343,9 +343,12 @@ void SquareRecorder::OnMicrophoneSample(HRESULT status, DWORD flags,
     }
   }
   const HRESULT hr = ReadMicrophone();
-  if (FAILED(hr)) {
-    DebugLog("SquareRecorder: microphone ended " + HrToString(hr));
-  }
+  if (FAILED(hr)) MicrophoneLost(hr);
+}
+
+void SquareRecorder::MicrophoneLost(HRESULT hr) {
+  DebugLog("SquareRecorder: microphone ended " + HrToString(hr));
+  if (options_.on_microphone_lost) options_.on_microphone_lost(hr);
 }
 
 HRESULT SquareRecorder::Finish() {
