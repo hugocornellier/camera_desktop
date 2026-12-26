@@ -18,7 +18,7 @@
 //
 // The capture engine's record sink writes the camera's whole frames and has
 // no place to change them, so these recordings are made from the preview's
-// frames instead, with a sink writer and the default microphone of their own.
+// frames instead, with a sink writer and a microphone of their own.
 class SquareRecorder {
  public:
   struct Options {
@@ -27,6 +27,7 @@ class SquareRecorder {
     int fps = 30;
     int video_bitrate = 0;
     bool enable_audio = false;
+    std::wstring microphone_id;  // Empty for the system's default.
     int audio_bitrate = 0;  // <= 0 for the default.
   };
 
@@ -38,7 +39,8 @@ class SquareRecorder {
   SquareRecorder& operator=(const SquareRecorder&) = delete;
 
   // Opens the file, and the microphone if asked. Without a usable microphone
-  // it records without audio. Needs COM, like Finish.
+  // it records without audio, or fails when |microphone_id| chose one. Needs
+  // COM, like Finish.
   HRESULT Start();
 
   // Records a tightly packed BGRA frame captured at |sample_time| (100 ns

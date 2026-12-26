@@ -168,6 +168,17 @@ class RecordHandler: NSObject {
         input.append(sampleBuffer)
     }
 
+    /// Ends the audio track of the running recording, so that the writer
+    /// doesn't hold back the video to wait for sound that never comes. Call it
+    /// on the queue that calls `appendAudioBuffer`.
+    func finishAudio() {
+        lock.lock()
+        let input = audioInput
+        audioInput = nil
+        lock.unlock()
+        input?.markAsFinished()
+    }
+
     /// Stops recording and finalizes the file.
     /// - Parameter completion: Called with the output file path on success, or nil on failure.
     func stopRecording(completion: @escaping (String?) -> Void) {

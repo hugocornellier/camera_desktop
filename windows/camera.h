@@ -71,6 +71,8 @@ class Camera : public std::enable_shared_from_this<Camera> {
   // CameraDesktopSettings.mirror: whether frames start out mirrored.
   // |square_size| and |square_overlay| (an encoded picture, or empty) are
   // CameraDesktopSettings.squareSize and squareOverlay; 0 keeps whole frames.
+  // |microphone_id| is CameraDesktopSettings.microphoneId, or empty for the
+  // system's default microphone.
   void Initialize(
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result,
       pixel_utils::StreamFormat stream_format =
@@ -78,7 +80,8 @@ class Camera : public std::enable_shared_from_this<Camera> {
       bool fixed_frame_rate = false,
       const capture_format::Request* format_request = nullptr,
       bool mirror = true, int square_size = 0,
-      std::vector<uint8_t> square_overlay = {});
+      std::vector<uint8_t> square_overlay = {},
+      const std::wstring& microphone_id = std::wstring());
 
   // Turns horizontal mirroring of the camera's frames on or off while it
   // runs: the preview, image stream, photos and recordings all follow, and
@@ -198,7 +201,12 @@ class Camera : public std::enable_shared_from_this<Camera> {
   std::vector<capture_format::Format> formats_;
   int active_format_ = -1;
   double active_fps_ = 0.0;
-  // Set by FindBaseMediaTypes and StartPreviewInternal when a request fails:
+  // CameraDesktopSettings.microphoneId (set in Initialize, before the engine
+  // starts), or empty for the system's default. Always empty without
+  // enableAudio.
+  std::wstring microphone_id_;
+  // Set by CreateCaptureEngine, FindBaseMediaTypes and StartPreviewInternal
+  // when a request fails:
   // the initialize error to report instead of the generic one.
   std::string init_error_code_;
   std::string init_error_message_;

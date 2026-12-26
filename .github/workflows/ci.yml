@@ -222,6 +222,12 @@ jobs:
               -o "${t}_capture_format_chooser_test"
             "./${t}_capture_format_chooser_test"
           done
+          g++ -std=c++17 -Wall -Wextra -Werror -Wconversion \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Ilinux -Itest/native \
+            test/native/linux_microphone_rules_test.cc \
+            -o linux_microphone_rules_test
+          ./linux_microphone_rules_test
       # -O3, as Flutter's Linux template builds release apps and plugins.
       - name: Time the yuv420 (NV12) stream conversion
         run: |
@@ -401,6 +407,81 @@ jobs:
         if: always()
         run: ci/fake_camera.sh logs
 
+  # Microphone selection on Linux, on both sound servers: two microphones, each
+  # with its own tone (ci/fake_microphones.sh). The integration test records
+  # with each of them chosen, and with none, whichever is the default, and
+  # finds in the recordings which one was heard. It also unplugs the chosen one
+  # before and during a recording.
+  test-linux-microphones:
+    name: test-linux-microphones (${{ matrix.server }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        server: [pulseaudio, pipewire]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Install Linux dependencies, v4l2loopback and the sound server
+        run: |
+          sudo apt-get update
+          # As in test-linux-stream-e2e.
+          extra="linux-modules-extra-$(uname -r)"
+          apt-cache show "$extra" > /dev/null 2>&1 || extra=""
+          case ${{ matrix.server }} in
+            pulseaudio) server="pulseaudio" ;;
+            pipewire) server="pipewire pipewire-pulse wireplumber" ;;
+          esac
+          sudo apt-get install -y \
+            clang cmake ninja-build pkg-config \
+            libgtk-3-dev \
+            libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-ugly \
+            gstreamer1.0-plugins-bad \
+            gstreamer1.0-pulseaudio \
+            gstreamer1.0-tools \
+            libmpv-dev \
+            pulseaudio-utils $server \
+            xvfb v4l-utils ffmpeg \
+            "linux-headers-$(uname -r)" \
+            $extra \
+            v4l2loopback-dkms
+      - name: Prefetch media_kit native archives
+        uses: ./.github/actions/prefetch-media-kit
+        with:
+          platform: linux
+          dest: build/linux/x64/debug
+      - name: Create a virtual camera
+        run: |
+          sudo modprobe videodev
+          sudo modprobe v4l2loopback devices=1 video_nr=10 \
+            card_label="CI Camera" exclusive_caps=1
+          sudo udevadm settle
+          sudo chmod 666 /dev/video10
+          ci/fake_camera.sh start /dev/video10 yuyv422 640 480 30 red
+      - name: Create two microphones
+        run: ci/fake_microphones.sh start ${{ matrix.server }}
+      - name: Run the microphone integration test
+        run: |
+          ci/fake_camera.sh check
+          cd example
+          xvfb-run -a flutter test integration_test/microphone_test.dart \
+            -d linux --dart-define=MICROPHONE_TEST=true \
+            --dart-define=MICROPHONE_TEST_440=fake_mic_440 \
+            --dart-define=MICROPHONE_TEST_1000=fake_mic_1000 \
+            --dart-define=MICROPHONE_TEST_TOOL="$GITHUB_WORKSPACE/ci/fake_microphones.sh"
+      - name: Feeder and sound server logs
+        if: always()
+        run: |
+          ci/fake_camera.sh logs
+          ci/fake_microphones.sh logs
+
   # End-to-end image stream check on Windows without a webcam: the plugin is
   # built with a test-only fake camera (solid red YUY2 frames at 15, 30 or 60
   # fps, see windows/fake_camera_source.h) that feeds the real Media
@@ -417,7 +498,8 @@ jobs:
   # fake camera a red | blue picture (CAMERA_DESKTOP_FAKE_CAMERA_PATTERN) and
   # checks frames, photos and recordings are mirrored by default, unmirrored
   # with CameraDesktopSettings.mirror false, and follow setMirror, in YUY2 and
-  # again in motion JPEG (CAMERA_DESKTOP_FAKE_CAMERA_MJPG).
+  # again in motion JPEG (CAMERA_DESKTOP_FAKE_CAMERA_MJPG). Last, what can be
+  # checked of microphone selection without a microphone.
   test-windows-stream-e2e:
     runs-on: windows-latest
     timeout-minutes: 30
@@ -514,6 +596,20 @@ jobs:
             -d windows --dart-define=MIRROR_TEST_CAMERA=windows-fake-mjpg \
             --dart-define=MIRROR_TEST_VIDEO_DIR="$GITHUB_WORKSPACE/mirror-videos-mjpg" -v 2>&1 \
             | tee ../e2e-mirror-mjpg.log | grep -E "mirror-pattern|tests? passed|failed|Error|Exception"
+      - name: Allow microphone access
+        shell: pwsh
+        run: |
+          foreach ($h in 'HKCU', 'HKLM') {
+            reg add "$h\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone" /v Value /t REG_SZ /d Allow /f
+          }
+      - name: Run the microphone integration test
+        shell: bash
+        run: |
+          set -o pipefail
+          cd example
+          flutter test integration_test/microphone_test.dart \
+            -d windows --dart-define=MICROPHONE_TEST=true -v 2>&1 \
+            | tee ../e2e-microphone.log | grep -E "\[microphone\]|tests? passed|failed|Error|Exception"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -533,3 +629,4 @@ jobs:
           grep -E "camera_desktop/windows|preset-size|error C[0-9]|error LNK|warning C[0-9]" e2e-preset-size.log | tail -200 || true
           grep -E "camera_desktop/windows|mirror-pattern|error C[0-9]|error LNK|warning C[0-9]" e2e-mirror.log | tail -200 || true
           grep -E "camera_desktop/windows|mirror-pattern|error C[0-9]|error LNK|warning C[0-9]" e2e-mirror-mjpg.log | tail -200 || true
+          grep -E "camera_desktop/windows|\[microphone\]|error C[0-9]|error LNK|warning C[0-9]" e2e-microphone.log | tail -200 || true

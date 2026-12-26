@@ -5,6 +5,7 @@ import 'package:camera_platform_interface/camera_platform_interface.dart';
 import 'package:flutter/foundation.dart' show listEquals;
 
 import 'capture_format.dart';
+import 'microphone.dart';
 
 /// The luma range of `ImageFormatGroup.yuv420` image stream frames.
 enum CameraDesktopYuvRange {
@@ -29,6 +30,7 @@ class CameraDesktopSettings {
     this.mirror = true,
     this.squareSize,
     this.squareOverlay,
+    this.microphoneId,
   }) : assert(
          squareSize == null || (squareSize > 0 && squareSize % 2 == 0),
          'squareSize must be positive and even',
@@ -101,6 +103,19 @@ class CameraDesktopSettings {
   /// never transparent themselves: JPEG and H.264 can't be.
   final Uint8List? squareOverlay;
 
+  /// The [CameraDesktopMicrophone.id] of the microphone to record sound from;
+  /// null (the default) uses the system's default microphone. Only used with
+  /// `MediaSettings.enableAudio`.
+  ///
+  /// Exact or fail: another microphone never takes its place. Initializing
+  /// the camera throws a `CameraException` with code `microphone_unavailable`
+  /// when the microphone isn't there, and so does starting a recording when
+  /// it was unplugged since. When it is unplugged during a recording,
+  /// `onCameraError` reports it, and the video goes on without sound (on
+  /// Windows, the camera stops and the recording ends there). With null,
+  /// video is recorded without sound when there is no microphone.
+  final String? microphoneId;
+
   @override
   bool operator ==(Object other) =>
       other is CameraDesktopSettings &&
@@ -109,7 +124,8 @@ class CameraDesktopSettings {
       other.captureFormat == captureFormat &&
       other.mirror == mirror &&
       other.squareSize == squareSize &&
-      listEquals(other.squareOverlay, squareOverlay);
+      listEquals(other.squareOverlay, squareOverlay) &&
+      other.microphoneId == microphoneId;
 
   @override
   int get hashCode => Object.hash(
@@ -119,6 +135,7 @@ class CameraDesktopSettings {
     mirror,
     squareSize,
     Object.hashAll(squareOverlay ?? const []),
+    microphoneId,
   );
 
   @override
@@ -126,5 +143,6 @@ class CameraDesktopSettings {
       'CameraDesktopSettings(yuv420Range: ${yuv420Range.name}, '
       'fixedFrameRate: $fixedFrameRate, captureFormat: $captureFormat, '
       'mirror: $mirror, squareSize: $squareSize, '
-      'squareOverlay: ${squareOverlay?.length} bytes)';
+      'squareOverlay: ${squareOverlay?.length} bytes, '
+      'microphoneId: $microphoneId)';
 }

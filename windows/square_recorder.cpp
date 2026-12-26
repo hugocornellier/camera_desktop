@@ -91,8 +91,9 @@ HRESULT SquareRecorder::Start() {
     hr = OpenMicrophone();
     if (SUCCEEDED(hr)) hr = CreateWriter(true);
     if (FAILED(hr)) {
-      DebugLog("SquareRecorder: recording without audio " + HrToString(hr));
+      DebugLog("SquareRecorder: no audio " + HrToString(hr));
       CloseMicrophone();
+      if (!options_.microphone_id.empty()) return hr;
     }
   }
   // A writer keeps the streams it was given: start over without audio.
@@ -112,10 +113,14 @@ HRESULT SquareRecorder::OpenMicrophone() {
                         MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_GUID);
   }
   // The default device: the first enumerated one can be a virtual one that
-  // records silence.
+  // records silence. The endpoint ID and role attributes must not be combined.
   if (SUCCEEDED(hr)) {
-    hr = attrs->SetUINT32(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_ROLE,
-                          eMultimedia);
+    hr = options_.microphone_id.empty()
+             ? attrs->SetUINT32(
+                   MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_ROLE, eMultimedia)
+             : attrs->SetString(
+                   MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_ENDPOINT_ID,
+                   options_.microphone_id.c_str());
   }
   if (SUCCEEDED(hr)) hr = MFCreateDeviceSource(attrs.Get(), &microphone_);
   if (SUCCEEDED(hr)) {

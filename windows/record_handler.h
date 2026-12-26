@@ -22,10 +22,12 @@ class RecordHandler {
   // Configures IMFCaptureRecordSink with H264 video + optional AAC audio.
   // Must be called before IMFCaptureEngine::StartRecord().
   // fps / video_bitrate ≤ 0 → let engine use source defaults.
+  // Without audio when it can't be added, unless |require_audio|: then fails.
   HRESULT InitRecordSink(IMFCaptureEngine* capture_engine,
                          IMFMediaType* base_capture_media_type,
                          const std::wstring& path, bool enable_audio,
-                         int fps, int video_bitrate, int audio_bitrate = 0);
+                         int fps, int video_bitrate, int audio_bitrate = 0,
+                         bool require_audio = false);
 
   bool CanStart() const { return state_ == RecordState::kNotStarted; }
   bool CanStop()  const { return state_ == RecordState::kRunning; }

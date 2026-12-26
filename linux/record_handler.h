@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "microphones.h"
 #include "square_crop.h"
 
 // Records the camera pipeline's tee to a file. Each recording gets its own
@@ -21,6 +22,8 @@
 //
 // Audio (optional, when enable_audio is true):
 //   autoaudiosrc → queue → audioconvert → audioresample → encoder → mux
+//   (the chosen microphone's own source instead of autoaudiosrc, with
+//   CameraDesktopSettings.microphoneId)
 //
 // To stop, the branch is unlinked from the tee while the tee pad is idle and
 // EOS is sent into the branch only. The file is finalized while the camera's
@@ -42,21 +45,30 @@ class RecordHandler {
   // Sets what the next recording uses, and checks an H.264 encoder exists.
   // |tee| is the pipeline tee element to branch from. |width|, |height| and
   // |fps| describe the video (the branch takes whatever the tee delivers).
-  // |enable_audio| adds an audio source and encoder to the recording.
   // |square| makes the recording square when it has a size.
+  // |enable_audio| adds an audio source and encoder to the recording: the
+  // system's default microphone, or |microphone| when it isn't null. With a
+  // |microphone|, StartRecording fails instead of recording without sound.
   // Returns true on success; sets |error| on failure.
   bool Setup(GstElement* pipeline, GstElement* tee,
              int width, int height, int fps, int video_bitrate,
              int audio_bitrate, bool enable_audio,
-             const square_crop::Config& square, GError** error);
+             const square_crop::Config& square,
+             const microphones::Microphone* microphone, GError** error);
 
   // Builds the recording branch, writing to |output_path|, and attaches it
-  // to the tee. Returns true on success; sets |error| on failure.
+  // to the tee. Returns true on success; sets |error| on failure:
+  // G_IO_ERROR_NOT_FOUND when the chosen microphone can't be opened.
   bool StartRecording(const std::string& output_path, GError** error);
 
   // Stops recording: detaches the branch from the tee and sends EOS through
   // it. |method_call| is responded to asynchronously when the file is ready.
   void StopRecording(FlMethodCall* method_call);
+
+  // Ends the recording's sound, and goes on with the video, when |message| is
+  // an error from the chosen microphone. Returns whether it was, and sets
+  // |first| for the first one of a recording.
+  bool HandleMicrophoneError(GstMessage* message, bool* first);
 
   // True from StartRecording until the stopped recording's file is done.
   bool is_recording() const { return is_recording_; }
@@ -103,6 +115,8 @@ class RecordHandler {
   int width_ = 0;
   int height_ = 0;
   square_crop::Config square_;
+  bool has_microphone_ = false;  // A microphone was chosen: microphone_.
+  microphones::Microphone microphone_;
 
   // The current branch. pipeline_ and tee_ hold a ref while it exists.
   GstElement* pipeline_ = nullptr;
@@ -125,6 +139,7 @@ class RecordHandler {
   bool is_recording_ = false;
   bool stopping_ = false;
   bool has_audio_ = false;
+  bool microphone_lost_ = false;
   bool using_matroskamux_ = false;  // H-6: true when mp4mux is unavailable
 
   // The stop waiting for its file, and the idle source that finishes it

@@ -1,8 +1,35 @@
-## 3.1.0 (unreleased)
+## 3.2.0 (unreleased)
 
 ### Features
 
 * `CameraDesktopSettings(squareSize: 480)` takes square pictures and recordings: the center of each frame, scaled to that size. `squareOverlay` draws a picture over them, for example to give a video message a round shape, or as a watermark. The preview and image stream keep the whole frame. Off by default.
+
+## 3.1.0
+
+### Features
+
+* Choose the microphone that records, on macOS, Linux and Windows. `CameraDesktopPlugin.availableMicrophones()` lists the microphones (`CameraDesktopMicrophone`: `id`, `name` and `isDefault`), and `CameraDesktopSettings(microphoneId: ...)` records with exactly the one chosen. When it isn't there, initializing fails with `microphone_unavailable`, and so does starting a recording when it was unplugged since; it is never replaced by another. When it is unplugged during a recording, `onCameraError` reports it and the video goes on without sound (on Windows, the camera stops and the recording ends there). Without a `microphoneId`, recordings use the system's default microphone, as before.
+* The example app has a microphone menu in its settings, and shows camera errors.
+
+### Documentation
+
+* The README is shorter and in simpler sentences. It now also covers errors, streaming while recording, where files are saved, and the Linux packages that recording needs (the install commands lacked them).
+
+### Fixes
+
+* `getPlatformCapabilities()` now returns `supportsAudioBitrateControl`, as the README said. `audioBitrate` already worked on every platform.
+* macOS: errors of a running camera (a capture session error or interruption) now reach `onCameraError`. They were sent without the description the Dart side reads, so they were lost.
+
+### Tests
+
+* A microphone integration test on Linux CI, with PulseAudio and with PipeWire: two virtual microphones, each with its own tone, recorded with each chosen and with none, whichever is the default, and the tone found in each recording; and the chosen one unplugged before and during a recording. On Windows CI, which has no microphone, the list, an unknown microphone and none chosen. XCTests on macOS for the list, an unknown microphone, and a recording whose sound ends early.
+
+## 3.0.1
+
+### Fixes
+
+* macOS and Windows: recordings use the system's default microphone instead of the first one listed (#38, thanks @azamat7g). The first can be a virtual device, which recorded a silent audio track. Linux already lets the system choose (`autoaudiosrc`), so it is unchanged.
+* Windows: opening a camera could now and then (up to 1 in 100 times in a stress test) give no frames, or a `startVideoRecording` that never returned. Since 3.0.0, a needless call before adding the mirror effect made Media Foundation drop the start of the preview or the recording. Without it, 3 of 10,000 openings in the same test still stalled.
 
 ## 3.0.0
 

@@ -41,6 +41,16 @@ inline std::string WideToUtf8(const std::wstring& w) {
   return s;
 }
 
+inline std::wstring Utf8ToWide(const std::string& s) {
+  if (s.empty()) return {};
+  int size = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(),
+                                 nullptr, 0);
+  std::wstring w(size, L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(),
+                      w.data(), size);
+  return w;
+}
+
 inline std::string HrToString(HRESULT hr) {
   std::ostringstream ss;
   ss << "0x" << std::hex << static_cast<unsigned long>(hr);

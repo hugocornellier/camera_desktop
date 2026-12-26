@@ -16,6 +16,7 @@
 #include "capture_formats.h"
 #include "device_enumerator.h"
 #include "logging.h"
+#include "microphones.h"
 
 CameraDesktopPlugin* CameraDesktopPlugin::instance_ = nullptr;
 
@@ -174,6 +175,8 @@ void CameraDesktopPlugin::HandleMethodCall(
 
   if (method == "availableCameras") {
     HandleAvailableCameras(std::move(result));
+  } else if (method == "availableMicrophones") {
+    HandleAvailableMicrophones(std::move(result));
   } else if (method == "getPlatformCapabilities") {
     HandleGetPlatformCapabilities(std::move(result));
   } else if (method == "supportsCaptureFormatSelection") {
@@ -255,6 +258,29 @@ void CameraDesktopPlugin::HandleAvailableCameras(
   }).detach();
 }
 
+void CameraDesktopPlugin::HandleAvailableMicrophones(
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  auto* raw_result = result.release();
+  std::thread([raw_result]() {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> async_result(
+        raw_result);
+    flutter::EncodableList list;
+    for (const auto& microphone : microphones::List()) {
+      list.push_back(flutter::EncodableValue(flutter::EncodableMap{
+          {flutter::EncodableValue("id"),
+           flutter::EncodableValue(WideToUtf8(microphone.id))},
+          {flutter::EncodableValue("name"),
+           flutter::EncodableValue(WideToUtf8(microphone.name))},
+          {flutter::EncodableValue("isDefault"),
+           flutter::EncodableValue(microphone.is_default)},
+      }));
+    }
+    async_result->Success(flutter::EncodableValue(list));
+    CoUninitialize();
+  }).detach();
+}
+
 void CameraDesktopPlugin::HandleGetPlatformCapabilities(
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
   result->Success(flutter::EncodableValue(flutter::EncodableMap{
@@ -263,6 +289,8 @@ void CameraDesktopPlugin::HandleGetPlatformCapabilities(
       {flutter::EncodableValue("supportsVideoFpsControl"),
        flutter::EncodableValue(true)},
       {flutter::EncodableValue("supportsVideoBitrateControl"),
+       flutter::EncodableValue(true)},
+      {flutter::EncodableValue("supportsAudioBitrateControl"),
        flutter::EncodableValue(true)},
   }));
 }
@@ -524,6 +552,8 @@ void CameraDesktopPlugin::HandleInitialize(
       square_overlay = *bytes;
     }
   }
+  // CameraDesktopSettings.microphoneId: exactly this microphone, or fail.
+  const char* microphone_id = string_arg("microphoneId");
   // CameraDesktopSettings.captureFormat: exactly this format, or fail.
   capture_format::Request format_request;
   auto format_it = args.find(flutter::EncodableValue("captureFormat"));
@@ -541,7 +571,9 @@ void CameraDesktopPlugin::HandleInitialize(
                      fixed_frame_rate != nullptr && *fixed_frame_rate,
                      has_format ? &format_request : nullptr,
                      mirror == nullptr || *mirror,
-                     static_cast<int>(square_size), std::move(square_overlay));
+                     static_cast<int>(square_size), std::move(square_overlay),
+                     microphone_id ? Utf8ToWide(microphone_id)
+                                   : std::wstring());
 }
 
 void CameraDesktopPlugin::HandleTakePicture(

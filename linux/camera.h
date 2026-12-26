@@ -14,6 +14,7 @@
 #include "capture_format_chooser.h"
 #include "device_enumerator.h"
 #include "frame_rate_hold.h"
+#include "microphones.h"
 #include "pixel_utils.h"
 #include "record_handler.h"
 #include "square_crop.h"
@@ -80,8 +81,17 @@ class Camera {
   // `fixedFrameRate` asks the camera to hold its frame rate in dim light
   // (see HoldFrameRate). `captureFormat` (CameraDesktopSettings.captureFormat)
   // captures in exactly that format instead of the preset's. `squareSize` and
-  // `squareOverlay` make pictures and recordings square.
+  // `squareOverlay` make pictures and recordings square. `microphoneId`
+  // (CameraDesktopSettings.microphoneId) is what chosen_microphone_id then
+  // returns; the caller has checked that it is there.
   void Initialize(FlMethodCall* method_call);
+
+  // The microphone recordings use, or empty for the system's default (always
+  // without enableAudio). Main thread only.
+  const std::string& chosen_microphone_id() const { return microphone_id_; }
+  // The microphone |method_call|, an initialize call, asks for, or empty when
+  // it asks for none or this camera doesn't record sound.
+  std::string RequestedMicrophoneId(FlMethodCall* method_call) const;
 
   // Captures a still image and saves it to a temporary JPEG file.
   // Responds to |method_call| with the file path or an error.
@@ -91,8 +101,11 @@ class Camera {
   void PausePreview();
   void ResumePreview();
 
-  // Starts video recording (silent, no audio).
-  void StartVideoRecording(FlMethodCall* method_call);
+  // Starts video recording, with sound when the camera was created with
+  // enableAudio: from |microphone|, the one chosen_microphone_id names, or
+  // from the system's default when it is null.
+  void StartVideoRecording(FlMethodCall* method_call,
+                           const microphones::Microphone* microphone);
 
   // Stops video recording and returns the file path.
   void StopVideoRecording(FlMethodCall* method_call);
@@ -185,6 +198,9 @@ class Camera {
   int run_width_ = 0;
   int run_height_ = 0;
   double run_fps_ = 0.0;
+
+  // CameraDesktopSettings.microphoneId, set by Initialize; main thread only.
+  std::string microphone_id_;
 
   // fixedFrameRate, set by Initialize; main thread only.
   bool frame_rate_fixed_requested_ = false;

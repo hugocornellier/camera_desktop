@@ -1343,3 +1343,107 @@ class SquareCropTests: XCTestCase {
     XCTAssertEqual(track.naturalSize, CGSize(width: 480, height: 480))
   }
 }
+
+/// Choosing a microphone (`CameraDesktopSettings.microphoneId`).
+class MicrophoneTests: XCTestCase {
+
+  func testMicrophoneEnumeration() {
+    // The list may be empty on CI/headless machines.
+    let microphones = DeviceEnumerator.enumerateMicrophones()
+    XCTAssertEqual(Set(microphones.map(\.id)).count, microphones.count)
+    XCTAssertLessThanOrEqual(microphones.filter(\.isDefault).count, 1)
+  }
+
+  func testTheDefaultMicrophoneIsTheSystemsElseTheFirst() {
+    let devices = [(id: "a", name: "A"), (id: "b", name: "B")]
+    XCTAssertEqual(DeviceEnumerator.microphones(devices, defaultId: "b"), [
+      MicrophoneInfo(id: "a", name: "A", isDefault: false),
+      MicrophoneInfo(id: "b", name: "B", isDefault: true),
+    ])
+    XCTAssertEqual(
+      DeviceEnumerator.microphones(devices, defaultId: nil).map(\.isDefault),
+      [true, false])
+    XCTAssertEqual(DeviceEnumerator.microphones([], defaultId: nil), [])
+  }
+
+  func testAnUnknownMicrophoneFailsBeforeTheCameraIsOpened() throws {
+    let channel = FlutterMethodChannel(
+      name: "plugins.flutter.io/camera_desktop",
+      binaryMessenger: MethodChannelFallbackNV12Tests.RecordingMessenger())
+    let session = CameraSession(
+      cameraId: 1,
+      config: .init(deviceId: "test", resolutionPreset: 0, enableAudio: true,
+                    targetFps: 30, targetBitrate: 0, audioBitrate: 0),
+      textureRegistry: MethodChannelFallbackNV12Tests.NullTextureRegistry(),
+      methodChannel: channel)
+    session.microphoneId = "no-such-microphone"
+    let replied = expectation(description: "replied")
+    var reply: Any?
+    session.setupSession { reply = $0; replied.fulfill() }
+    wait(for: [replied], timeout: 10)
+    let error = try XCTUnwrap(reply as? FlutterError)
+    XCTAssertEqual(error.code, "microphone_unavailable")
+    XCTAssertEqual(error.message, "There is no microphone no-such-microphone")
+  }
+
+  /// A microphone unplugged after the first second: the video must go on.
+  func testVideoGoesOnAfterTheAudioTrackEnds() throws {
+    let handler = RecordHandler()
+    let path = try handler.startRecording(
+      width: 640, height: 480, targetFps: 30, targetBitrate: 0,
+      audioBitrate: 0, enableAudio: true)
+    defer { try? FileManager.default.removeItem(atPath: path) }
+    let frames = 120
+    for i in 0..<frames {
+      let pb = try XCTUnwrap(TestPixelBuffers.make(
+        width: 640, height: 480, format: TestPixelBuffers.nv12, ioSurface: true))
+      TestPixelBuffers.fillNV12(pb, colour: (200, 60, 40))
+      handler.appendVideoBuffer(try XCTUnwrap(TestPixelBuffers.sampleBuffer(pb, index: i)))
+      if i < 30 { handler.appendAudioBuffer(try silence(index: i)) }
+      if i == 30 { handler.finishAudio() }
+      Thread.sleep(forTimeInterval: 1.0 / 30.0)
+    }
+    let done = expectation(description: "finishWriting")
+    var finished: String?
+    handler.stopRecording { finished = $0; done.fulfill() }
+    wait(for: [done], timeout: 60)
+    XCTAssertEqual(finished, path)
+
+    let asset = AVURLAsset(url: URL(fileURLWithPath: path))
+    let video = try XCTUnwrap(asset.tracks(withMediaType: .video).first)
+    let audio = try XCTUnwrap(asset.tracks(withMediaType: .audio).first)
+    XCTAssertEqual(video.timeRange.duration.seconds, 4, accuracy: 0.2)
+    XCTAssertEqual(audio.timeRange.duration.seconds, 1, accuracy: 0.2)
+  }
+
+  /// 1/30 s of 48 kHz mono silence, at frame [index] of a 30 fps stream.
+  private func silence(index: Int) throws -> CMSampleBuffer {
+    let count = 1600
+    var description = AudioStreamBasicDescription(
+      mSampleRate: 48000, mFormatID: kAudioFormatLinearPCM,
+      mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+      mBytesPerPacket: 2, mFramesPerPacket: 1, mBytesPerFrame: 2,
+      mChannelsPerFrame: 1, mBitsPerChannel: 16, mReserved: 0)
+    var format: CMAudioFormatDescription?
+    CMAudioFormatDescriptionCreate(
+      allocator: nil, asbd: &description, layoutSize: 0, layout: nil,
+      magicCookieSize: 0, magicCookie: nil, extensions: nil,
+      formatDescriptionOut: &format)
+    var block: CMBlockBuffer?
+    CMBlockBufferCreateWithMemoryBlock(
+      allocator: nil, memoryBlock: nil, blockLength: count * 2,
+      blockAllocator: nil, customBlockSource: nil, offsetToData: 0,
+      dataLength: count * 2, flags: kCMBlockBufferAssureMemoryNowFlag,
+      blockBufferOut: &block)
+    CMBlockBufferFillDataBytes(
+      with: 0, blockBuffer: try XCTUnwrap(block), offsetIntoDestination: 0,
+      dataLength: count * 2)
+    var sample: CMSampleBuffer?
+    CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+      allocator: nil, dataBuffer: try XCTUnwrap(block),
+      formatDescription: try XCTUnwrap(format), sampleCount: count,
+      presentationTimeStamp: CMTime(value: CMTimeValue(index * count), timescale: 48000),
+      packetDescriptions: nil, sampleBufferOut: &sample)
+    return try XCTUnwrap(sample)
+  }
+}

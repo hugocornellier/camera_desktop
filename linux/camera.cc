@@ -115,6 +115,18 @@ int64_t Camera::RegisterTexture() {
   return texture_id_;
 }
 
+std::string Camera::RequestedMicrophoneId(FlMethodCall* method_call) const {
+  FlValue* args = fl_method_call_get_args(method_call);
+  if (!config_.enable_audio || args == nullptr ||
+      fl_value_get_type(args) != FL_VALUE_TYPE_MAP) {
+    return "";
+  }
+  FlValue* id = fl_value_lookup_string(args, "microphoneId");
+  return id != nullptr && fl_value_get_type(id) == FL_VALUE_TYPE_STRING
+             ? fl_value_get_string(id)
+             : "";
+}
+
 void Camera::Initialize(FlMethodCall* method_call) {
   if (state_.load() != CameraState::kCreated) {
     g_info("[camera_desktop] Camera %d: Initialize called in unexpected state %d",
@@ -189,6 +201,7 @@ void Camera::Initialize(FlMethodCall* method_call) {
                                    details, nullptr);
       return;
     }
+    microphone_id_ = RequestedMicrophoneId(method_call);
 
     // CameraDesktopSettings.captureFormat: exactly this format, or fail.
     has_capture_request_ = false;
@@ -821,7 +834,14 @@ gboolean Camera::OnBusMessage(GstBus* bus, GstMessage* msg,
                                        : "initialization_failed");
         self->state_.store(CameraState::kCreated);
       } else if (s == CameraState::kRunning || s == CameraState::kPaused) {
-        self->SendError(err->message);
+        bool first = false;
+        if (!self->record_handler_->HandleMicrophoneError(msg, &first)) {
+          self->SendError(err->message);
+        } else if (first) {
+          self->SendError(std::string("The chosen microphone stopped, the "
+                                      "recording goes on without sound: ") +
+                          err->message);
+        }
       }
 
       g_error_free(err);
@@ -951,7 +971,8 @@ void Camera::TakePicture(FlMethodCall* method_call) {
   g_object_unref(task);
 }
 
-void Camera::StartVideoRecording(FlMethodCall* method_call) {
+void Camera::StartVideoRecording(FlMethodCall* method_call,
+                                 const microphones::Microphone* microphone) {
   CameraState s = state_.load();
   if (s != CameraState::kRunning && s != CameraState::kPaused) {
     g_info("[camera_desktop] Camera %d: StartVideoRecording called but camera"
@@ -973,7 +994,8 @@ void Camera::StartVideoRecording(FlMethodCall* method_call) {
                                                 std::lround(run_fps_))),
                                 config_.target_bitrate,
                                 config_.audio_bitrate,
-                                config_.enable_audio, square_, &error)) {
+                                config_.enable_audio, square_, microphone,
+                                &error)) {
       g_info("[camera_desktop] Camera %d: RecordHandler::Setup failed: %s",
              camera_id_, error ? error->message : "unknown error");
       g_autoptr(FlValue) details = fl_value_new_null();
@@ -999,7 +1021,10 @@ void Camera::StartVideoRecording(FlMethodCall* method_call) {
   if (!record_handler_->StartRecording(tmp_path, &error)) {
     g_autoptr(FlValue) details = fl_value_new_null();
     fl_method_call_respond_error(
-        method_call, "recording_start_failed",
+        method_call,
+        g_error_matches(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND)
+            ? "microphone_unavailable"
+            : "recording_start_failed",
         error ? error->message : "Failed to start recording", details,
         nullptr);
     if (error) g_error_free(error);

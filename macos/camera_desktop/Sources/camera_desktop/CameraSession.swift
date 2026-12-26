@@ -74,6 +74,12 @@ class CameraSession: NSObject {
     /// Crops pictures and recordings, not the preview or the image stream
     /// (`CameraDesktopSettings.squareSize`); nil to keep the whole frame.
     private var squareCrop: SquareCrop?
+    /// The microphone the app chose (`CameraDesktopSettings.microphoneId`), or
+    /// nil for the system's default. Internal, for tests.
+    var microphoneId: String?
+    /// The chosen microphone, once the session has it. Its `isConnected` never
+    /// turns true again: plugged back in, the microphone is another device.
+    private var microphone: AVCaptureDevice?
 
     struct CameraConfig {
         let deviceId: String
@@ -127,17 +133,21 @@ class CameraSession: NSObject {
     /// With [fixedFrameRate] the camera may not slow down below its frame
     /// rate in dim light (see `applyFrameRate`). Frames are mirrored unless
     /// [mirror] is false. With [squareCrop], pictures and recordings are square.
+    /// With [microphoneId], fails unless that microphone can record; it is
+    /// ignored without `enableAudio`.
     func initialize(pixelFormat: OSType = kCVPixelFormatType_32BGRA,
                     fixedFrameRate: Bool = false,
                     captureFormat: CaptureFormatChooser.Request? = nil,
                     mirror: Bool = true,
                     squareCrop: SquareCrop? = nil,
+                    microphoneId: String? = nil,
                     result: @escaping FlutterResult) {
         self.pixelFormat = pixelFormat
         self.fixedFrameRateRequested = fixedFrameRate
         self.captureFormatRequest = captureFormat
         self.mirrorRequested = mirror
         self.squareCrop = squareCrop
+        self.microphoneId = config.enableAudio ? microphoneId : nil
         AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
             guard let self = self else { return }
             if !granted {
@@ -154,8 +164,24 @@ class CameraSession: NSObject {
         }
     }
 
-    private func setupSession(result: @escaping FlutterResult) {
+    /// Internal, for tests.
+    func setupSession(result: @escaping FlutterResult) {
         let session = AVCaptureSession()
+
+        // Exactly the chosen microphone, checked before the camera is touched.
+        microphone = nil
+        if let id = microphoneId {
+            guard let chosen = AVCaptureDevice.captureDevices(mediaType: .audio)
+                .first(where: { $0.uniqueID == id }) else {
+                DispatchQueue.main.async {
+                    result(FlutterError(code: "microphone_unavailable",
+                                        message: "There is no microphone \(id)",
+                                        details: nil))
+                }
+                return
+            }
+            microphone = chosen
+        }
 
         // Find the video device FIRST so we can validate preset support against it.
         let devices = AVCaptureDevice.captureDevices(mediaType: .video)
@@ -218,9 +244,23 @@ class CameraSession: NSObject {
         }
 
         // Add audio input if enabled.
-        if config.enableAudio {
-            let audioDevices = AVCaptureDevice.captureDevices(mediaType: .audio)
-            let audioDevice = audioDevices.first
+        if let microphone = microphone {
+            do {
+                try CameraSession.addMicrophone(microphone, to: session)
+            } catch {
+                let message = error.localizedDescription
+                DispatchQueue.main.async {
+                    result(FlutterError(code: "microphone_unavailable",
+                                        message: "Could not open the microphone "
+                                            + "\(microphone.uniqueID): \(message)",
+                                        details: nil))
+                }
+                return
+            }
+        } else if config.enableAudio {
+            // The first listed device can be a virtual one that records silence.
+            let audioDevice = AVCaptureDevice.default(for: .audio)
+                ?? AVCaptureDevice.captureDevices(mediaType: .audio).first
             if let audioDevice = audioDevice {
                 do {
                     let audioInput = try AVCaptureDeviceInput(device: audioDevice)
@@ -353,6 +393,13 @@ class CameraSession: NSObject {
                        name: .AVCaptureSessionInterruptionEnded,
                        object: session)
 
+        if let microphone = microphone {
+            nc.addObserver(self,
+                           selector: #selector(microphoneWasDisconnected(_:)),
+                           name: .AVCaptureDeviceWasDisconnected,
+                           object: microphone)
+        }
+
         captureSession = session
         pendingInitResult = result
         firstFrameReceived = false
@@ -374,26 +421,50 @@ class CameraSession: NSObject {
         }
     }
 
-    @objc private func sessionRuntimeError(_ notification: Notification) {
-        let error = notification.userInfo?[AVCaptureSessionErrorKey] as? Error
-        let message = error?.localizedDescription ?? "Unknown runtime error"
+    /// Records [session]'s sound from [microphone] (internal, for tests).
+    static func addMicrophone(_ microphone: AVCaptureDevice,
+                              to session: AVCaptureSession) throws {
+        let input = try AVCaptureDeviceInput(device: microphone)
+        guard session.canAddInput(input) else {
+            throw NSError(domain: "camera_desktop", code: -1, userInfo: [
+                NSLocalizedDescriptionKey: "the camera session can't use it",
+            ])
+        }
+        session.addInput(input)
+    }
+
+    /// Reports an error of the running camera (`onCameraError` in Dart).
+    private func sendError(_ description: String) {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.methodChannel?.invokeMethod("cameraError", arguments: [
                 "cameraId": self.cameraId,
-                "message": message,
+                "description": description,
             ])
         }
     }
 
-    @objc private func sessionWasInterrupted(_ notification: Notification) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            self.methodChannel?.invokeMethod("cameraError", arguments: [
-                "cameraId": self.cameraId,
-                "message": "Camera session interrupted",
-            ])
+    @objc private func microphoneWasDisconnected(_ notification: Notification) {
+        guard recordHandler.isRecording else { return }
+        audioQueue.async { [recordHandler] in recordHandler.finishAudio() }
+        sendError("The chosen microphone stopped, the recording goes on without sound")
+    }
+
+    @objc private func sessionRuntimeError(_ notification: Notification) {
+        let error = notification.userInfo?[AVCaptureSessionErrorKey] as? NSError
+        // The chosen microphone, unplugged: `microphoneWasDisconnected` reports
+        // it, and the session goes on.
+        if let microphone = microphone, error?.domain == AVFoundationErrorDomain,
+           error?.code == AVError.Code.deviceWasDisconnected.rawValue,
+           (error?.userInfo[AVErrorDeviceKey] as? AVCaptureDevice)?.uniqueID
+               == microphone.uniqueID {
+            return
         }
+        sendError(error?.localizedDescription ?? "Unknown runtime error")
+    }
+
+    @objc private func sessionWasInterrupted(_ notification: Notification) {
+        sendError("Camera session interrupted")
     }
 
     @objc private func sessionInterruptionEnded(_ notification: Notification) {
@@ -436,6 +507,15 @@ class CameraSession: NSObject {
         let enableAudio = config.enableAudio
 
         sessionQueue.async { [self] in
+            // Unplugged since initialize: fail instead of recording without sound.
+            if let microphone = self.microphone, !microphone.isConnected {
+                DispatchQueue.main.async {
+                    result(FlutterError(code: "microphone_unavailable",
+                                        message: "The microphone \(microphone.uniqueID) is gone",
+                                        details: nil))
+                }
+                return
+            }
             do {
                 _ = try self.recordHandler.startRecording(
                     width: self.squareCrop?.size ?? self.actualWidth,

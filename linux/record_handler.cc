@@ -1,5 +1,6 @@
 #include "record_handler.h"
 
+#include <glib/gstdio.h>
 #include <gst/video/video.h>
 
 #include <algorithm>
@@ -29,6 +30,9 @@ static const char* kAudioEncoderCandidates[] = {
     "lamemp3enc",
 };
 static const int kNumAudioEncoderCandidates = 4;
+
+// Marks the source of a chosen microphone, to know its errors by.
+static const char kMicrophoneKey[] = "camera-desktop-microphone";
 
 static bool HasFactory(const char* name) {
   GstElementFactory* factory = gst_element_factory_find(name);
@@ -90,7 +94,9 @@ bool RecordHandler::Setup(GstElement* pipeline, GstElement* tee,
                           int width, int height, int /*fps*/,
                           int video_bitrate, int audio_bitrate,
                           bool enable_audio,
-                          const square_crop::Config& square, GError** error) {
+                          const square_crop::Config& square,
+                          const microphones::Microphone* microphone,
+                          GError** error) {
   encoder_name_ = DetectEncoder();
   if (encoder_name_.empty()) {
     g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
@@ -129,6 +135,8 @@ bool RecordHandler::Setup(GstElement* pipeline, GstElement* tee,
   width_ = width;
   height_ = height;
   square_ = square;
+  has_microphone_ = microphone != nullptr;
+  microphone_ = microphone ? *microphone : microphones::Microphone();
   return true;
 }
 
@@ -264,7 +272,20 @@ bool RecordHandler::BuildAudioBranch(GError** error) {
     return false;
   }
 
-  audio_source_ = Add("autoaudiosrc", "rec_audio_src");
+  if (has_microphone_) {
+    audio_source_ = microphones::CreateSource(microphone_, "rec_audio_src");
+    if (!audio_source_) {
+      g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
+                  "Could not open the microphone %s", microphone_.id.c_str());
+      return false;
+    }
+    g_object_set_data(G_OBJECT(audio_source_), kMicrophoneKey,
+                      GINT_TO_POINTER(1));
+    gst_bin_add(GST_BIN(pipeline_), audio_source_);
+    elements_.push_back(audio_source_);
+  } else {
+    audio_source_ = Add("autoaudiosrc", "rec_audio_src");
+  }
   GstElement* queue = Add("queue", "rec_audio_queue");
   GstElement* convert = Add("audioconvert", "rec_audio_conv");
   GstElement* resample = Add("audioresample", "rec_audio_resample");
@@ -402,18 +423,29 @@ bool RecordHandler::StartRecording(const std::string& output_path,
   }
 
   has_audio_ = false;
+  microphone_lost_ = false;
   if (enable_audio_) {
     GError* audio_error = nullptr;
     bool ok = BuildAudioBranch(&audio_error);
     for (size_t i = elements_.size(); ok && i > video_count_; i--) {
       if (!gst_element_sync_state_with_parent(elements_[i - 1])) {
-        g_set_error(&audio_error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                    "Failed to start the audio elements");
+        const bool microphone_failed =
+            has_microphone_ && elements_[i - 1] == audio_source_;
+        g_set_error(&audio_error, G_IO_ERROR,
+                    microphone_failed ? G_IO_ERROR_NOT_FOUND
+                                      : G_IO_ERROR_FAILED,
+                    microphone_failed ? "Could not open the chosen microphone"
+                                      : "Failed to start the audio elements");
         ok = false;
       }
     }
     if (ok) {
       has_audio_ = true;
+    } else if (has_microphone_) {
+      g_propagate_error(error, audio_error);
+      RemoveBranch();
+      g_unlink(output_path.c_str());  // The filesink created it.
+      return false;
     } else {
       // Audio setup failed, log warning but continue without audio.
       g_warning("Audio setup failed: %s. Recording without audio.",
@@ -503,6 +535,22 @@ gboolean RecordHandler::OnStopped(gpointer user_data) {
   return G_SOURCE_REMOVE;
 }
 
+bool RecordHandler::HandleMicrophoneError(GstMessage* message, bool* first) {
+  *first = false;
+  GstObject* source = GST_MESSAGE_SRC(message);
+  if (!source || !g_object_get_data(G_OBJECT(source), kMicrophoneKey)) {
+    return false;
+  }
+  // A lost one posts more errors as it is closed, after its recording.
+  if (source == GST_OBJECT(audio_source_) && !microphone_lost_) {
+    microphone_lost_ = true;
+    *first = true;
+    // The muxer must not wait for sound that never comes.
+    if (!stopping_) gst_element_send_event(audio_source_, gst_event_new_eos());
+  }
+  return true;
+}
+
 void RecordHandler::StopRecording(FlMethodCall* method_call) {
   if (!is_recording_ || stopping_) {
     g_autoptr(FlValue) details = fl_value_new_null();
@@ -530,7 +578,7 @@ void RecordHandler::StopRecording(FlMethodCall* method_call) {
   gst_object_unref(filesink_pad);
 
   // Audio: the live source sends EOS down its own branch to the muxer.
-  if (has_audio_ && audio_source_) {
+  if (has_audio_ && audio_source_ && !microphone_lost_) {
     gst_element_send_event(audio_source_, gst_event_new_eos());
   }
 

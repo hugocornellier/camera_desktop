@@ -29,11 +29,12 @@ Add `camera_desktop` alongside `camera` in your `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  camera: ^0.11.0
-  camera_desktop: ^3.0.0
+  camera: ^0.12.0
+  camera_desktop: ^3.1.0
 ```
 
-That's it. All three desktop platforms are covered, no additional packages needed.
+One package covers all three platforms. Needs Flutter 3.41+ (Dart 3.11+) and
+macOS 10.15+. Then do the [platform setup](#platform-specific-setup).
 
 ## Usage
 
@@ -55,12 +56,21 @@ final file = await controller.takePicture();
 // Record
 await controller.startVideoRecording();
 final video = await controller.stopVideoRecording();
+
+// Release the camera
+await controller.dispose();
 ```
+
+- **Files** are `.jpg` and `.mp4` in the system's temp folder. Move the ones you
+  keep.
+- **Sound** is recorded by default. Pass `enableAudio: false` for none.
+- **Camera names** look like `FaceTime HD Camera (device id)`. Show users the
+  part before the last ` (`.
 
 ### Advanced Settings
 
-`CameraController` (camera 0.11.x+) accepts optional `fps`, `videoBitrate`, and
-`audioBitrate` parameters at construction time:
+`CameraController` takes optional `fps`, `videoBitrate` and
+`audioBitrate`:
 
 ```dart
 final controller = CameraController(
@@ -73,13 +83,28 @@ final controller = CameraController(
 );
 ```
 
-These settings are applied during `initialize()`. To change them you must
-`dispose()` the controller and create a new one, see [Limitations](#limitations).
+They are fixed once initialized. To change them, `dispose()` the controller and
+create a new one.
+
+Everything else is set per camera with `CameraDesktopSettings`, **before** the
+camera is initialized. It works with `CameraController`:
+
+```dart
+import 'package:camera_desktop/camera_desktop.dart';
+import 'package:camera_platform_interface/camera_platform_interface.dart'; // add to pubspec
+
+final plugin = CameraPlatform.instance as CameraDesktopPlugin;
+plugin.setCameraSettings(
+  camera,
+  const CameraDesktopSettings(mirror: false, fixedFrameRate: true),
+);
+```
+
+Each call replaces the camera's previous settings. Pass `null` to reset them.
 
 #### Resolution presets
 
-Each `ResolutionPreset` selects the same size on Linux, macOS and Windows, as
-the `camera` docs give them:
+Presets are the same on Linux, macOS and Windows:
 
 | Preset | Selects |
 |--------|---------|
@@ -90,81 +115,48 @@ the `camera` docs give them:
 | `ultraHigh` | up to 2160p |
 | `max` | the camera's highest |
 
-The preset is a height limit: the camera's biggest (tallest, then widest)
-format within it that reaches 15 fps is used, at that size's highest frame
-rate. If none reaches 15 fps, the biggest within the limit at any rate; if
-none fits, the camera's smallest. Only formats wider than tall count, unless
-the camera has none. A `CameraDesktopSettings.captureFormat` request (see
-below) replaces the preset's choice.
-
-Presets are targets, as the `camera` docs say, not exact sizes: frames arrive
-at the real camera format's own size and are never scaled. A camera with
-nothing as small as `low` or `medium` delivers its smallest real size for
-them. For example, on a MacBook camera whose smallest format is 640x480,
-`low` and `medium` both give 640x480. Read the size from the frames (or
-`activeCaptureFormat`) rather than assuming it from the preset.
+- A preset is a **height limit**. It picks the biggest landscape format within
+  it that reaches 15 fps (any rate if none does).
+- Nothing small enough? You get the camera's smallest format. A MacBook camera
+  that starts at 640x480 gives 640x480 for both `low` and `medium`.
+- Frames are never scaled. Read the size from the frame or
+  `activeCaptureFormat`, not from the preset.
+- To pick an exact format, see [Capture formats](#capture-formats).
 
 #### Frame rate
 
-On macOS and Windows, `fps` also sets the camera's frame rate within the
-format the resolution preset selects (as `camera` does on iOS), besides the
-recording encoder's rate. The preset selects the same size as without `fps`:
+`fps` sets the camera's rate and the recording's. It never changes the size.
 
-- A rate the format doesn't support falls back to the highest supported rate
-  below it, or to the lowest when it is below them all. For example, 60 on a
-  camera limited to 30 gives 30, and 50 on a camera offering 60 and 30 gives 30.
-- It is the most the camera delivers. Within a range such as 15-30 fps the
-  camera may slow down in dim light to expose longer. USB cameras usually
-  offer single rates (60, 30, 25, ...), which are held.
-- With auto exposure, many USB cameras also lengthen exposures in dim light
-  whatever rate is set, and deliver fewer frames; more light restores the rate.
-- On Windows the rate is one of the camera's media types at that size, so
-  29.97 fps cameras give 29.97 for 30. Without `fps`, Windows keeps the
-  highest rate at that size, as before.
-
-On Linux, the camera runs at a rate it supports and frames are dropped to
-match `fps` (30 when not passed, 5 to 60). Above the camera's rate the image
-stream gets no extra frames: asking 60 of a 30 fps camera still streams 30.
+- **Unsupported rate:** the next lower supported one is used, or the lowest if
+  there is none. 60 on a 30 fps camera gives 30.
+- **It is a maximum.** Many cameras slow down in dim light. To prevent that, see
+  below.
+- **Windows:** rates are the camera's own, so 30 can mean 29.97. Without `fps`,
+  the highest rate is used.
+- **Linux:** frames are dropped to match `fps` (5 to 60, default 30).
 
 ##### Holding the rate in dim light
 
-To keep the rate in dim light, with frames getting darker instead, set
-`fixedFrameRate` for that camera before it is initialized (this also works with
-`CameraController`). It suits motion analysis and constant frame rate
-recording, and holds `fps`, or the format's rate when `fps` isn't passed:
+`fixedFrameRate: true` keeps the rate; frames get darker instead. Use it for
+motion analysis or constant frame rate recording. Not every camera can, so check
+after initializing:
 
 ```dart
-final plugin = CameraPlatform.instance as CameraDesktopPlugin;
-plugin.setCameraSettings(
-  camera,
-  const CameraDesktopSettings(fixedFrameRate: true),
-);
-// After initializing:
-final held = plugin.isFrameRateFixed(cameraId); // controller.cameraId
+final held = plugin.isFrameRateFixed(controller.cameraId);
 ```
 
-`isFrameRateFixed` says whether the rate is really held: true for built-in
-cameras and Continuity Camera. An external USB camera is set the same way but
-reported as not held, because its own auto exposure can still slow it down,
-which macOS doesn't let apps control.
-
-On Linux and Windows, `fixedFrameRate` turns off the camera's auto exposure
-priority, a UVC control most USB webcams have (`exposure_auto_priority` in
-`v4l2-ctl --list-ctrls`), so auto exposure can't lower the rate. It is set
-back when the camera is disposed; an app killed before that leaves it off
-until the camera is unplugged. `isFrameRateFixed` is true when the camera
-has the control and it reads back off, and false for cameras without it (many
-virtual cameras) and for PipeWire cameras on Linux, which still open as usual.
+- **macOS:** true for built-in cameras and Continuity Camera. False for USB
+  cameras: their own auto exposure can still slow them down.
+- **Linux and Windows:** true for cameras with an auto exposure priority control
+  (most USB webcams). False for many virtual cameras and for PipeWire cameras.
+  The control is restored on dispose. If the app is killed first, it stays off
+  until the camera is unplugged.
 
 #### Capture formats
 
-A resolution preset picks the camera's capture format for you. To choose one
-yourself (a size, an encoding and a frame rate the camera offers), list the
-camera's formats and request one before the camera is initialized (this also
-works with `CameraController`):
+Choose an exact size, encoding and frame rate instead of a preset:
 
 ```dart
-final plugin = CameraPlatform.instance as CameraDesktopPlugin;
 if (await plugin.supportsCaptureFormatSelection(camera)) {
   final formats = await plugin.availableCaptureFormats(camera);
   // e.g. nv12 (420v) 1920x1080 fps 60, 30; yuy2 (yuvs) 1920x1080 fps 30, ...
@@ -181,57 +173,99 @@ if (await plugin.supportsCaptureFormatSelection(camera)) {
     ),
   );
 }
-// After initializing: the format the camera captures in, whether chosen by
-// the preset or the request.
-final active = plugin.activeCaptureFormat(cameraId); // controller.cameraId
+// After initializing, the format in use (from a preset too):
+final active = plugin.activeCaptureFormat(controller.cameraId);
 ```
 
-- **Exact or fail:** the camera captures at exactly that size (and encoding,
-  when given), and frames are delivered at that size. When the camera has no
-  such format, initializing throws a `CameraException` with code
-  `capture_format_unavailable`; where the camera
-  or platform can't select formats, `capture_format_unsupported`.
-- **Ties:** when several formats match, the first in the camera's order that
-  supports the frame rate is used, else the first. The rate falls back as for
-  `fps`, and `fixedFrameRate` applies to it.
-- **Encodings** have common names on every platform (`nv12`, `yuy2`, `uyvy`,
-  `mjpeg`); `rawEncoding` is the platform's own code:
-  - macOS: the format's media subtype, such as `420v`, `420f` or `yuvs`.
-    `420v` and `420f` are listed as separate `nv12` formats, and a USB
-    camera's MJPEG modes are decoded by the system and listed as `420v`.
-  - Windows: the Media Foundation subtype, such as `YUY2`, `NV12` or `MJPG`
-    (`RGB32` and the other RGB subtypes by name). Formats are the camera's
-    device media types on its preview stream, grouped by size and encoding,
-    with each frame rate it lists.
-  - Linux: the V4L2 pixel format, such as `YUYV`, `MJPG` or `NV12`. Only the
-    formats the plugin's GStreamer pipeline can capture are listed (raw YUV,
-    RGB and gray formats, and motion JPEG, which it decodes). A camera that
-    lists sizes as a range offers the common sizes within it.
-- **Platforms:** macOS and Windows support it for every camera. On Linux, V4L2
-  cameras do; PipeWire cameras (`pw:` in their name) don't
-  (`supportsCaptureFormatSelection` is false and `activeCaptureFormat` is
-  null). On Linux the camera runs at the requested rate, and frames are
-  delivered at that rate too (`fps` alone drops frames to match).
-- **Capture is not delivery:** the capture encoding is what the camera sends.
-  Image stream frames are still BGRA or `yuv420` (with `yuv420Range`), whatever
-  the camera captures in.
+- **Exact or fail:** initializing throws a `CameraException`:
+  `capture_format_unavailable` if the camera lacks the format,
+  `capture_format_unsupported` if formats can't be selected.
+- **Frame rate** falls back as `fps` does. If several formats match, the first
+  that supports the rate wins, else the first.
+- **Support:** every camera on macOS and Windows, V4L2 cameras on Linux. Not
+  PipeWire cameras (`pw:` in the name): `supportsCaptureFormatSelection` is
+  false and `activeCaptureFormat` is null.
+- **Capture only:** this is what the camera sends. Stream frames are still BGRA
+  or `yuv420`.
+- **Encodings:** `encoding` is the common name (`nv12`, `yuy2`, `uyvy`, `mjpeg`,
+  or null). `rawEncoding` is the platform's code:
+
+| Platform | `rawEncoding` | Notes |
+|----------|---------------|-------|
+| macOS | `420v`, `420f`, `yuvs`, ... | `420v` and `420f` are both `nv12`. USB MJPEG modes are listed as `420v`. |
+| Windows | `YUY2`, `NV12`, `MJPG`, `RGB32`, ... | Media Foundation subtypes. |
+| Linux | `YUYV`, `MJPG`, `NV12`, ... | V4L2 formats. Only those the plugin can capture (raw and motion JPEG) are listed. |
+
+#### Microphones
+
+Recordings use the system's default microphone. To choose another:
+
+```dart
+final microphones = await plugin.availableMicrophones();
+// e.g. Built-in Microphone (isDefault), USB Microphone
+plugin.setCameraSettings(
+  camera,
+  CameraDesktopSettings(microphoneId: microphones[i].id),
+);
+```
+
+- **Needs `enableAudio`.** With no microphone chosen and none connected, video
+  has no sound.
+- **Exact or fail:** a chosen microphone is never replaced. If it is missing,
+  initializing or starting a recording throws a `CameraException` with code
+  `microphone_unavailable`.
+- **Unplugged while recording:** `onCameraError` reports it. On macOS and Linux
+  the video goes on without sound. On Windows the camera stops:
+  `stopVideoRecording` returns the video so far, then create the camera again.
+  Windows does the same when the default microphone is unplugged.
+- **Save the `id`, show the `name`.** Ids are stable; names can repeat.
+- **Linux with ALSA alone:** no microphone is marked as the default.
+
+### Errors
+
+Failed calls throw a `CameraException`. Check its `code`:
+
+| Code | Meaning |
+|------|---------|
+| `permission_denied` | The user refused the camera (macOS). |
+| `no_camera`, `camera_not_found` | The camera is gone (macOS; Linux and Windows). |
+| `initialization_failed`, `initialization_timeout`, `input_failed`, `output_failed` | The camera could not start. It may be in use. |
+| `capture_format_unavailable`, `capture_format_unsupported`, `capture_format_failed` | See [Capture formats](#capture-formats). |
+| `microphone_unavailable` | See [Microphones](#microphones). |
+| `not_running`, `no_frame`, `capture_failed` | No photo could be taken. |
+| `recording_failed`, `recording_setup_failed`, `recording_start_failed`, `recording_stop_failed` | The recording failed. On Linux, often a missing [package](#linux). |
+
+Errors while the camera runs arrive here:
+
+```dart
+CameraPlatform.instance.onCameraError(controller.cameraId).listen((error) {
+  print(error.description);
+});
+```
 
 ## Platform-Specific Setup
 
 ### Linux
 
-Install GStreamer development libraries:
+Install GStreamer, to build and to run your app:
 
 ```bash
 # Ubuntu/Debian
-sudo apt install libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-good
+sudo apt install libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+  gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly
 
 # Fedora
-sudo dnf install gstreamer1-devel gstreamer1-plugins-base-devel gstreamer1-plugins-good
+sudo dnf install gstreamer1-devel gstreamer1-plugins-base-devel \
+  gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-openh264
 
 # Arch
-sudo pacman -S gstreamer gst-plugins-base gst-plugins-good
+sudo pacman -S gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly
 ```
+
+- **Your users need the plugins too** (not the `-dev` and `-devel` packages).
+- **Recording** needs the last two on each line: an H.264 encoder and
+  `h264parse`. Preview, photos and streaming work without them.
+- **Flatpak:** cameras come through PipeWire and its permission prompt.
 
 ### macOS
 
@@ -253,9 +287,14 @@ For sandboxed apps, add to your entitlements:
 <true/>
 ```
 
+- The camera prompt appears at `initialize()`.
+- **Permission refused without a prompt?** Started from a terminal or IDE, the
+  app can be judged by that program's permission. Start it with `open` instead.
+
 ### Windows
 
-No additional setup required.
+Nothing to install. If Windows blocks microphone access, `initialize()` fails
+unless `enableAudio` is false.
 
 ## Features
 
@@ -267,6 +306,7 @@ No additional setup required.
 | Video recording | Yes | Yes | Yes |
 | Image streaming | Yes | Yes | Yes |
 | Audio recording | Yes | Yes | Yes |
+| Microphone selection | Yes | Yes | Yes |
 | Resolution presets | Yes | Yes | Yes |
 | Custom FPS | Yes | Yes | Yes |
 | Video bitrate control | Yes | Yes | Yes |
@@ -276,43 +316,22 @@ No additional setup required.
 
 ## Mirror / Flip Behavior
 
-On every platform the camera's frames are mirrored natively (like a webcam
-selfie view), so `buildPreview()` returns the texture as-is. The preview, image
-stream frames, photos and recordings all come from the same mirrored frames:
-
-* **macOS**: the capture connections' `isVideoMirrored`.
-* **Linux**: a GStreamer `videoflip` element before the preview, photo and
-  recording branches.
-* **Windows**: a Media Foundation effect on the capture engine's source
-  (`IMFCaptureSource::AddEffect`), before the preview and record sinks.
-
-The mirror state can be toggled at runtime via `setMirror()`:
+Frames are mirrored by default, like a selfie view. The preview, image stream,
+photos and recordings always match.
 
 ```dart
-import 'package:camera_desktop/camera_desktop.dart';
-
-final plugin = CameraDesktopPlugin();
-await plugin.setMirror(cameraId, false); // disable mirror
-await plugin.setMirror(cameraId, true);  // re-enable mirror
-```
-
-The camera keeps its capture format, size and frame rate when mirroring
-changes, and a recording in progress follows the change.
-
-To capture unmirrored frames from the start (for image analysis, for example),
-set `mirror: false` before the camera is initialized instead:
-
-```dart
+// Unmirrored from the first frame (for image analysis, for example):
 plugin.setCameraSettings(camera, const CameraDesktopSettings(mirror: false));
+
+// Or change it while the camera runs, even during a recording:
+await plugin.setMirror(controller.cameraId, false);
 ```
 
-Before 3.0.0, Windows did not mirror natively: `buildPreview()` flipped the
-preview widget with a `Transform`, while stream frames, photos and recordings
-were not mirrored. From 3.0.0 they are all mirrored by default. Apps that
-flipped Windows stream coordinates, photos or recordings themselves to match
-the preview should stop doing so. To keep the old unmirrored Windows frames,
-photos and recordings, use `CameraDesktopSettings(mirror: false)` (the
-preview is then unmirrored too).
+Changing it keeps the capture format, size and frame rate.
+
+**Upgrading from before 3.0.0 on Windows:** only the preview was mirrored then.
+Now everything is. Remove any flipping you did yourself, or set `mirror: false`
+(which also unmirrors the preview).
 
 ## Square Pictures and Videos
 
@@ -354,14 +373,13 @@ example app draws such overlays (`example/lib/capture_shape.dart`).
 
 ## Image Stream Format
 
-By default, frames from `startImageStream` use the same format on every desktop
-platform, matching `camera` on iOS and macOS:
+`startImageStream` delivers BGRA by default on every platform:
 
-- `image.format.group` is `ImageFormatGroup.bgra8888` and `image.format.raw` is
+- `image.format.group` is `ImageFormatGroup.bgra8888`, `image.format.raw` is
   `'BGRA'`.
-- There is a single plane with 4 bytes per pixel in **B, G, R, A** order.
-- Rows can be padded (macOS in particular), so always use
-  `planes[0].bytesPerRow` as the row stride rather than `width * 4`.
+- One plane, 4 bytes per pixel, in **B, G, R, A** order.
+- Rows can be padded. Use `planes[0].bytesPerRow` as the stride, not
+  `width * 4`.
 
 With [`package:image`](https://pub.dev/packages/image):
 
@@ -380,11 +398,8 @@ final decoded = img.Image.fromBytes(
 
 ### YUV 4:2:0
 
-`ImageFormatGroup.yuv420` works as it does with `camera` on iOS
-(`camera_avfoundation`) on every desktop platform: macOS since 2.1.0, Linux and
-Windows since 2.3.0. Stream frames are bi-planar 4:2:0 video range (NV12,
-`kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange`) with the same layout as on
-iOS. Earlier versions ignored the request and streamed BGRA.
+Ask for `yuv420` to get NV12 frames, laid out as `camera` does on iOS. They are
+well under half the size of BGRA (1.5 bytes per pixel instead of 4):
 
 ```dart
 final controller = CameraController(
@@ -394,84 +409,67 @@ final controller = CameraController(
 );
 ```
 
-- `image.format.group` is `ImageFormatGroup.yuv420` and `image.format.raw` is
+- `image.format.group` is `ImageFormatGroup.yuv420`, `image.format.raw` is
   `875704438` (`'420v'`).
-- `planes[0]` is the luma (Y) plane, one byte per pixel at full resolution. It
-  is a grayscale image, ready for computer vision without color conversion.
-- `planes[1]` is the interleaved chroma (Cb, Cr) plane at half the width and
-  height, 2 bytes per sample. Odd sizes round up: a 641x481 frame has 321x241
-  CbCr samples.
-- Use each plane's `bytesPerRow` as its row stride.
+- `planes[0]` is luma (Y), 1 byte per pixel: a ready-made grayscale image.
+- `planes[1]` is interleaved Cb, Cr at half the width and height, 2 bytes per
+  sample. Odd sizes round up: 641x481 has 321x241 samples.
+- Use each plane's `bytesPerRow` as its stride.
+- Values are video range: Y 16-235, Cb and Cr 16-240.
+- The preview, photos and recordings are unaffected.
+- Other groups (`jpeg`, `nv21`) give BGRA.
 
-Frames are a third of the size of BGRA (1.5 instead of 4 bytes per pixel).
-The preview, `takePicture` and video recording work the same in either format.
-Other groups (`jpeg`, `nv21`) fall back to BGRA everywhere, as on iOS.
-
-On macOS the camera produces 4:2:0 natively, so no conversion happens on
-capture. Linux and Windows already turn every camera frame into RGB for the
-preview, and convert that to NV12 for the stream on the CPU:
-
-- The matrix is **BT.601** (Rec. 601), the matrix of JPEG and of most YUV to
-  RGB code written for camera frames. Its luma is the usual grayscale
-  `0.299 R + 0.587 G + 0.114 B`.
-- The range is **video range**, as `'420v'` says: Y is 16-235 and Cb, Cr are
-  16-240. Pure red, for example, is Y 81, Cb 90, Cr 240.
-- Each CbCr sample is the average of the 2x2 pixels it covers (fewer at the
-  right and bottom edges of odd sizes).
-- The conversion runs only while a `yuv420` stream is active. On one core of
-  a GitHub Actions runner a 1920x1080 frame takes 1.2 to 2.7 ms on Linux and
-  4 to 6 ms on Windows (4 to 18% of the frame time at 30 fps), and a
-  1280x720 frame less than half of that.
-- With full range (below), Y and CbCr span 0-255 instead. Pure red is then
-  Y 76, Cb 85, Cr 255.
+**Cost:** none on macOS, where the camera produces it. Linux and Windows convert
+from RGB (BT.601) on the CPU, only while streaming. A 1080p frame took 1 to 3 ms
+on Linux and 4 to 6 ms on Windows on a CI machine.
 
 #### Full range
 
-Video range keeps luma in 16-235. For luma spanning 0-255, like an 8-bit
-grayscale image, ask for full range for that camera before it is initialized
-(this also works with `CameraController`):
+For luma that spans 0-255, like an 8-bit grayscale image:
 
 ```dart
-(CameraPlatform.instance as CameraDesktopPlugin).setCameraSettings(
+plugin.setCameraSettings(
   camera,
   const CameraDesktopSettings(yuv420Range: CameraDesktopYuvRange.full),
 );
 ```
 
-Frames then have `image.format.raw` `875704422` (`'420f'`,
-`kCVPixelFormatType_420YpCbCr8BiPlanarFullRange`) and the same layout, on
-macOS, Linux and Windows. `setCameraSettings(camera, null)` returns the camera
-to the defaults.
+`image.format.raw` is then `875704422` (`'420f'`). The layout is the same.
+
+### Streaming while recording
+
+`startVideoRecording(onAvailable: ...)` throws on desktop. Listen to the frames
+yourself instead, before or during the recording:
+
+```dart
+final frames = CameraPlatform.instance
+    .onStreamedFrameAvailable(controller.cameraId)
+    .listen((frame) { /* same planes and format as above */ });
+await controller.startVideoRecording();
+// ...
+final video = await controller.stopVideoRecording();
+await frames.cancel();
+```
 
 ## Platform Capabilities
 
-Query what the current platform supports at runtime:
+Check at runtime which controls to show:
 
 ```dart
-import 'package:camera_desktop/camera_desktop.dart';
-
-final caps = await CameraDesktopPlugin().getPlatformCapabilities();
-// caps['supportsMirrorControl'] == true
-// caps['supportsVideoFpsControl'] == true
-// caps['supportsVideoBitrateControl'] == true
-// caps['supportsAudioBitrateControl'] == true
+final caps = await plugin.getPlatformCapabilities();
+// supportsMirrorControl, supportsVideoFpsControl,
+// supportsVideoBitrateControl, supportsAudioBitrateControl: true or false
 ```
-
-This is useful when building UIs that conditionally expose controls based on the
-running platform.
 
 ## Limitations
 
-Desktop cameras generally do not support mobile-oriented features:
+Not supported on desktop. These calls do nothing or throw:
 
-- Flash/torch control
-- Exposure/focus point selection
-- Zoom (beyond 1.0x)
+- Flash and torch
+- Exposure and focus points
+- Zoom beyond 1.0x
 - Device orientation changes
-- Pause/resume video recording
-
-These methods either no-op or throw `CameraException` as appropriate.
-
-`fps`, `videoBitrate`, and `audioBitrate` are applied at initialization and cannot
-be changed on a running controller. To update them, `dispose()` the controller and
-create a new one with the desired settings.
+- Pausing and resuming a recording
+- Switching cameras during a recording
+- Video stabilization and zero shutter lag
+- Photo quality and format (photos are always JPEG)
