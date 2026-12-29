@@ -59,6 +59,7 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
             ImageStreamHandleBridge.releaseHandles(forCameraId: cameraId)
             session.dispose()
         }
+        UvcCameras.shared.restore()
     }
 
     public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -74,6 +75,10 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
             result(true)
         case "availableCaptureFormats":
             handleAvailableCaptureFormats(call: call, result: result)
+        case "cameraControls":
+            handleCameraControls(call: call, result: result)
+        case "setCameraControl":
+            handleSetCameraControl(call: call, result: result)
         case "create":
             handleCreate(call: call, result: result)
         case "initialize":
@@ -109,6 +114,7 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
             "supportsVideoFpsControl": true,
             "supportsVideoBitrateControl": true,
             "supportsAudioBitrateControl": true,
+            "supportsCameraControls": true,
         ])
     }
 
@@ -164,6 +170,54 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
                                         details: nil))
                 }
             }
+        }
+    }
+
+    /// The image controls of a USB camera; none for other cameras
+    /// (`CameraDesktopPlugin.cameraControls`).
+    private func handleCameraControls(call: FlutterMethodCall, result: @escaping FlutterResult) {
+        guard let name = (call.arguments as? [String: Any])?["cameraName"] as? String,
+              let deviceId = DeviceEnumerator.extractDeviceId(from: name) else {
+            result(FlutterError(code: "invalid_camera_name",
+                                message: "Could not extract device ID from camera name",
+                                details: nil))
+            return
+        }
+        UvcCameras.shared.with(deviceId) { controls in
+            let list = controls?.ranges().map(\.map) ?? []
+            DispatchQueue.main.async { result(list) }
+        }
+    }
+
+    private func handleSetCameraControl(call: FlutterMethodCall, result: @escaping FlutterResult) {
+        guard let args = call.arguments as? [String: Any],
+              let name = args["cameraName"] as? String,
+              let deviceId = DeviceEnumerator.extractDeviceId(from: name),
+              let control = args["control"] as? String,
+              let value = args["value"] as? Int else {
+            result(FlutterError(code: "invalid_args",
+                                message: "Missing cameraName, control or value",
+                                details: nil))
+            return
+        }
+        UvcCameras.shared.with(deviceId) { controls in
+            let reply: Any
+            do {
+                guard let controls = controls else { throw UvcControls.Failure.unavailable }
+                reply = try controls.set(control, to: value)
+            } catch UvcControls.Failure.unavailable {
+                reply = FlutterError(code: "camera_control_unavailable",
+                                     message: "The camera has no control \(control)", details: nil)
+            } catch UvcControls.Failure.outOfRange {
+                reply = FlutterError(code: "camera_control_out_of_range",
+                                     message: "\(value) is outside the range of \(control)",
+                                     details: nil)
+            } catch {
+                reply = FlutterError(code: "camera_control_failed",
+                                     message: "The camera refused \(value) for \(control)",
+                                     details: nil)
+            }
+            DispatchQueue.main.async { result(reply) }
         }
     }
 
@@ -365,6 +419,7 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
 
         ImageStreamHandleBridge.releaseHandles(forCameraId: cameraId)
         session?.dispose()
+        if let deviceId = session?.deviceId { UvcCameras.shared.restore(deviceId) }
         result(nil)
     }
 

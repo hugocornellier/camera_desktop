@@ -196,6 +196,27 @@ final active = plugin.activeCaptureFormat(controller.cameraId);
 | Windows | `YUY2`, `NV12`, `MJPG`, `RGB32`, ... | Media Foundation subtypes. |
 | Linux | `YUYV`, `MJPG`, `NV12`, ... | V4L2 formats. Only those the plugin can capture (raw and motion JPEG) are listed. |
 
+#### Exposure, gain and other image controls
+
+On macOS, for USB cameras:
+
+```dart
+for (final c in await plugin.cameraControls(camera)) {
+  print(c); // e.g. exposureTime 156 (1 to 10000, step 1, default 156)
+}
+await plugin.setCameraControl(camera, CameraDesktopControl.autoExposure, 0);
+await plugin.setCameraControl(camera, CameraDesktopControl.exposureTime, 100);
+```
+
+- **Which controls:** those the camera has, of `CameraDesktopControl`. The list
+  is empty for built-in cameras, Continuity Camera, and on Linux and Windows.
+- **Exposure time** is in units of 100 microseconds, so 100 is 10 ms. Turn
+  `autoExposure` off first; many cameras refuse a time while it is on.
+- **Sandboxed apps** need the `com.apple.security.device.usb` entitlement.
+  Without it the list is empty.
+- **Restored on dispose**, and when the app closes. If the app is killed first,
+  the values stay until the camera is unplugged.
+
 #### Microphones
 
 Recordings use the system's default microphone. To choose another:
@@ -419,7 +440,8 @@ Check at runtime which controls to show:
 ```dart
 final caps = await plugin.getPlatformCapabilities();
 // supportsMirrorControl, supportsVideoFpsControl,
-// supportsVideoBitrateControl, supportsAudioBitrateControl: true or false
+// supportsVideoBitrateControl, supportsAudioBitrateControl,
+// supportsCameraControls (macOS): true or false
 ```
 
 ## Limitations
@@ -427,7 +449,8 @@ final caps = await plugin.getPlatformCapabilities();
 Not supported on desktop. These calls do nothing or throw:
 
 - Flash and torch
-- Exposure and focus points
+- Exposure and focus points (for exposure by hand on macOS, see
+  [image controls](#exposure-gain-and-other-image-controls))
 - Zoom beyond 1.0x
 - Device orientation changes
 - Pausing and resuming a recording

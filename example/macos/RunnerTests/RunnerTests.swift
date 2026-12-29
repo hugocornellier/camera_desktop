@@ -1328,3 +1328,151 @@ class MicrophoneTests: XCTestCase {
     return try XCTUnwrap(sample)
   }
 }
+
+/// A USB camera made of a table of values, as a real one answers.
+private final class FakeUvcCamera: UvcTransport {
+  /// By unit and selector: minimum, maximum, step, default, current.
+  var values: [UInt16: [Int]]
+  /// Each write, as unit and selector, and value.
+  var writes: [(UInt16, Int)] = []
+  var descriptor: [UInt8]
+  /// How many of the next writes report an error, and whether they are
+  /// carried out all the same.
+  var errors = 0, errorsApply = false
+  /// Refuses the exposure time while auto exposure is on, as many cameras do.
+  private let mode: UInt16 = 0x0102, time: UInt16 = 0x0104
+
+  init(cameraControls: Int = 0b1010, processingControls: Int = 1 << 9 | 1) {
+    values = [
+      0x0102: [0, 0, 0b1001, 8, 8],
+      0x0104: [1, 10000, 1, 156, 156],
+      0x0204: [0, 190, 1, 140, 140],
+      0x0202: [-64, 64, 1, 0, -3],
+    ]
+    func bytes(_ value: Int, _ count: Int) -> [UInt8] {
+      (0..<count).map { UInt8(value >> (8 * $0) & 0xFF) }
+    }
+    descriptor = [9, 2, 0, 0, 2, 1, 0, 0x80, 250]
+      + [9, 4, 3, 0, 1, 14, 1, 0, 0]  // interface 3: video control
+      + [18, 0x24, 2, 1, 0x01, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 3] + bytes(cameraControls, 3)
+      + [13, 0x24, 5, 2, 1, 0, 0, 3] + bytes(processingControls, 3) + [0, 0]
+      + [9, 4, 4, 0, 0, 14, 2, 0, 0]  // interface 4: video streaming
+      + [13, 0x24, 5, 9, 1, 0, 0, 3, 0xFF, 0xFF, 0xFF, 0, 0]
+  }
+
+  private func key(_ value: UInt16, _ index: UInt16) -> UInt16 {
+    XCTAssertEqual(index & 0xFF, 3, "the video control interface")
+    return index & 0xFF00 | value >> 8
+  }
+
+  func configurationDescriptor() -> [UInt8]? { descriptor }
+
+  func get(_ request: UInt8, value: UInt16, index: UInt16, length: Int) -> [UInt8]? {
+    let place: [UInt8: Int] = [0x82: 0, 0x83: 1, 0x84: 2, 0x87: 3, 0x81: 4]
+    guard let v = values[key(value, index)], let i = place[request] else { return nil }
+    return (0..<length).map { UInt8(truncatingIfNeeded: v[i] >> (8 * $0)) }
+  }
+
+  func set(value: UInt16, index: UInt16, data: [UInt8]) -> Bool {
+    let key = key(value, index)
+    guard values[key] != nil, key != time || values[mode]?[4] == 1 else { return false }
+    let failing = errors > 0
+    if failing {
+      errors -= 1
+      if !errorsApply { return false }
+    }
+    var number = data.enumerated().reduce(0) { $0 | Int($1.element) << (8 * $1.offset) }
+    if key == 0x0202, number > 0x7FFF { number -= 0x10000 }
+    values[key]?[4] = number
+    writes.append((key, number))
+    return !failing
+  }
+}
+
+class UvcControlsTests: XCTestCase {
+
+  func testListsTheControlsTheCameraHas() throws {
+    let controls = try XCTUnwrap(UvcControls(transport: FakeUvcCamera()))
+    XCTAssertEqual(controls.ranges(), [
+      .init(name: "exposureTime", minimum: 1, maximum: 10000, step: 1, defaultValue: 156, value: 156),
+      .init(name: "gain", minimum: 0, maximum: 190, step: 1, defaultValue: 140, value: 140),
+      .init(name: "brightness", minimum: -64, maximum: 64, step: 1, defaultValue: 0, value: -3),
+      .init(name: "autoExposure", minimum: 0, maximum: 1, step: 1, defaultValue: 1, value: 1),
+    ])
+  }
+
+  func testAControlTheDescriptorLacksIsUnavailable() throws {
+    let camera = FakeUvcCamera(cameraControls: 0b10, processingControls: 0)
+    let controls = try XCTUnwrap(UvcControls(transport: camera))
+    XCTAssertEqual(controls.ranges().map(\.name), ["autoExposure"])
+    for name in ["exposureTime", "gain", "nonsense"] {
+      XCTAssertThrowsError(try controls.set(name, to: 5)) {
+        XCTAssertEqual($0 as? UvcControls.Failure, .unavailable)
+      }
+    }
+  }
+
+  func testSetsTheExposureByHandAndRestoresIt() throws {
+    let camera = FakeUvcCamera()
+    let controls = try XCTUnwrap(UvcControls(transport: camera))
+    XCTAssertThrowsError(try controls.set("exposureTime", to: 80)) {
+      XCTAssertEqual($0 as? UvcControls.Failure, .refused)
+    }
+    XCTAssertEqual(try controls.set("autoExposure", to: 0), 0)
+    XCTAssertEqual(try controls.set("exposureTime", to: 80), 80)
+    XCTAssertEqual(try controls.set("exposureTime", to: 300), 300)
+    XCTAssertEqual(try controls.set("brightness", to: -20), -20)
+    camera.writes.removeAll()
+    controls.restore()
+    XCTAssertEqual(camera.writes.map(\.0), [0x0104, 0x0202, 0x0102], "the exposure mode last")
+    XCTAssertEqual(camera.writes.map(\.1), [156, -3, 8])
+    camera.writes.removeAll()
+    controls.restore()
+    XCTAssertTrue(camera.writes.isEmpty, "nothing left to restore")
+  }
+
+  func testAnErrorNowAndThenIsNotAFailure() throws {
+    let camera = FakeUvcCamera()
+    let controls = try XCTUnwrap(UvcControls(transport: camera))
+    camera.errors = 1
+    XCTAssertEqual(try controls.set("gain", to: 60), 60, "asked again")
+    camera.errors = 1
+    camera.errorsApply = true
+    XCTAssertEqual(try controls.set("gain", to: 70), 70, "it had taken the value")
+    XCTAssertEqual(camera.writes.map(\.1), [60, 70])
+    camera.errors = 3
+    camera.errorsApply = false
+    XCTAssertThrowsError(try controls.set("gain", to: 80)) {
+      XCTAssertEqual($0 as? UvcControls.Failure, .refused)
+    }
+  }
+
+  func testValuesOutsideTheRangeAreNotSent() throws {
+    let camera = FakeUvcCamera()
+    let controls = try XCTUnwrap(UvcControls(transport: camera))
+    for (name, value) in [("gain", 191), ("gain", -1), ("autoExposure", 2)] {
+      XCTAssertThrowsError(try controls.set(name, to: value)) {
+        XCTAssertEqual($0 as? UvcControls.Failure, .outOfRange)
+      }
+    }
+    XCTAssertTrue(camera.writes.isEmpty)
+  }
+
+  func testDevicesWithoutVideoControlHaveNoControls() {
+    let camera = FakeUvcCamera()
+    camera.descriptor = [9, 2, 18, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 1, 3, 1, 1, 0]
+    XCTAssertNil(UvcControls(transport: camera))
+    camera.descriptor = [9, 2, 0]  // cut short
+    XCTAssertNil(UvcControls(transport: camera))
+  }
+
+  func testUsbAddressesInUniqueIds() throws {
+    let address = try XCTUnwrap(UvcCameras.usbAddress(ofUniqueId: "0x120000012345678"))
+    XCTAssertEqual(address.location, 0x0120_0000)
+    XCTAssertEqual(address.vendor, 0x1234)
+    XCTAssertEqual(address.product, 0x5678)
+    for id in ["3F45E80A-0176-46F7-B185-BB9E2C0E82E3", "", "0x12345678", "0xnothex12345"] {
+      XCTAssertNil(UvcCameras.usbAddress(ofUniqueId: id), id)
+    }
+  }
+}
