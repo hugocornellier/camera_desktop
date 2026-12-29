@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:stream_transform/stream_transform.dart';
 
+import 'camera_control.dart';
 import 'camera_settings.dart';
 import 'capture_format.dart';
 import 'image_stream_ffi.dart';
@@ -187,6 +188,70 @@ class CameraDesktopPlugin extends CameraPlatform {
         'availableMicrophones',
       );
       return [...?result?.map(CameraDesktopMicrophone.fromMap)];
+    } on PlatformException catch (e) {
+      throw CameraException(e.code, e.message);
+    }
+  }
+
+  /// The image controls [camera] has, such as its exposure time, with their
+  /// ranges and present values, in the order of [CameraDesktopControl].
+  ///
+  /// Only on macOS for now, and there only for USB cameras: empty for other
+  /// cameras and on other platforms. A sandboxed macOS app needs the
+  /// `com.apple.security.device.usb` entitlement; without it, the list is
+  /// empty too.
+  Future<List<CameraDesktopControlRange>> cameraControls(
+    CameraDescription camera,
+  ) async {
+    try {
+      final result = await _channel.invokeListMethod<Map<Object?, Object?>>(
+        'cameraControls',
+        {'cameraName': camera.name},
+      );
+      return [...?result?.map(CameraDesktopControlRange.fromMap).nonNulls]
+        ..sort((a, b) => a.control.index.compareTo(b.control.index));
+    } on MissingPluginException {
+      return const [];
+    } on PlatformException catch (e) {
+      throw CameraException(e.code, e.message);
+    }
+  }
+
+  /// Sets one of [camera]'s [cameraControls] and returns the value the camera
+  /// then reports. It works while the camera runs, and before.
+  ///
+  /// To set the exposure by hand, turn [CameraDesktopControl.autoExposure]
+  /// off first:
+  ///
+  /// ```dart
+  /// await plugin.setCameraControl(camera, CameraDesktopControl.autoExposure, 0);
+  /// await plugin.setCameraControl(camera, CameraDesktopControl.exposureTime, 100);
+  /// ```
+  ///
+  /// The camera keeps the values until it is unplugged, for every app that
+  /// uses it, so they are set back to what they were when the camera is
+  /// disposed or the app closes (not when it is killed).
+  ///
+  /// Throws a `CameraException`: `camera_control_unavailable` when the camera
+  /// or platform doesn't have the control, `camera_control_out_of_range`, or
+  /// `camera_control_failed` when the camera refuses the value.
+  Future<int> setCameraControl(
+    CameraDescription camera,
+    CameraDesktopControl control,
+    int value,
+  ) async {
+    try {
+      final result = await _channel.invokeMethod<int>('setCameraControl', {
+        'cameraName': camera.name,
+        'control': control.name,
+        'value': value,
+      });
+      return result!;
+    } on MissingPluginException {
+      throw CameraException(
+        'camera_control_unavailable',
+        'Camera controls are not available on this platform',
+      );
     } on PlatformException catch (e) {
       throw CameraException(e.code, e.message);
     }

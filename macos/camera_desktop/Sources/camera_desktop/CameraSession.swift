@@ -90,6 +90,9 @@ class CameraSession: NSObject {
         var requestedFps: Double? = nil
     }
 
+    /// The camera's AVFoundation unique ID.
+    var deviceId: String { config.deviceId }
+
     init(cameraId: Int, config: CameraConfig,
          textureRegistry: FlutterTextureRegistry,
          methodChannel: FlutterMethodChannel) {
