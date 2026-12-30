@@ -257,6 +257,30 @@ class CameraDesktopPlugin extends CameraPlatform {
     }
   }
 
+  /// Sets several of [camera]'s [cameraControls], in the order given, without
+  /// reading them back: the quickest way to change between two exposures while
+  /// the camera runs. Otherwise as [setCameraControl]; what came before a
+  /// control that fails stays set.
+  Future<void> setCameraControls(
+    CameraDescription camera,
+    Map<CameraDesktopControl, int> values,
+  ) async {
+    try {
+      await _channel.invokeMethod<void>('setCameraControls', {
+        'cameraName': camera.name,
+        'controls': [for (final control in values.keys) control.name],
+        'values': [...values.values],
+      });
+    } on MissingPluginException {
+      throw CameraException(
+        'camera_control_unavailable',
+        'Camera controls are not available on this platform',
+      );
+    } on PlatformException catch (e) {
+      throw CameraException(e.code, e.message);
+    }
+  }
+
   /// Broadcast stream for all camera events, filtered by cameraId downstream.
   final StreamController<CameraEvent> _eventStreamController =
       StreamController<CameraEvent>.broadcast();

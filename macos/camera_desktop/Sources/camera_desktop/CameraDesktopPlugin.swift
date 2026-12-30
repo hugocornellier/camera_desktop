@@ -79,6 +79,8 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
             handleCameraControls(call: call, result: result)
         case "setCameraControl":
             handleSetCameraControl(call: call, result: result)
+        case "setCameraControls":
+            handleSetCameraControls(call: call, result: result)
         case "create":
             handleCreate(call: call, result: result)
         case "initialize":
@@ -191,31 +193,79 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
 
     private func handleSetCameraControl(call: FlutterMethodCall, result: @escaping FlutterResult) {
         guard let args = call.arguments as? [String: Any],
-              let name = args["cameraName"] as? String,
-              let deviceId = DeviceEnumerator.extractDeviceId(from: name),
               let control = args["control"] as? String,
               let value = args["value"] as? Int else {
             result(FlutterError(code: "invalid_args",
-                                message: "Missing cameraName, control or value",
+                                message: "Missing control or value",
+                                details: nil))
+            return
+        }
+        withControls(call: call, result: result) { controls in
+            try self.naming(control, value) { try controls.set(control, to: value) }
+        }
+    }
+
+    private func handleSetCameraControls(call: FlutterMethodCall, result: @escaping FlutterResult) {
+        guard let args = call.arguments as? [String: Any],
+              let names = args["controls"] as? [String],
+              let values = args["values"] as? [Int], names.count == values.count else {
+            result(FlutterError(code: "invalid_args",
+                                message: "Missing controls or values",
+                                details: nil))
+            return
+        }
+        withControls(call: call, result: result) { controls in
+            for (control, value) in zip(names, values) {
+                try self.naming(control, value) { _ = try controls.send(control, value) }
+            }
+            return nil
+        }
+    }
+
+    /// A failure of one control, with its name and value.
+    private struct ControlFailure: Error {
+        let control: String
+        let value: Int
+        let cause: Error
+    }
+
+    private func naming<T>(_ control: String, _ value: Int, _ work: () throws -> T) throws -> T {
+        do { return try work() } catch {
+            throw ControlFailure(control: control, value: value, cause: error)
+        }
+    }
+
+    /// Replies with what [work] returns for the camera's controls.
+    private func withControls(call: FlutterMethodCall, result: @escaping FlutterResult,
+                              _ work: @escaping (UvcControls) throws -> Any?) {
+        guard let name = (call.arguments as? [String: Any])?["cameraName"] as? String,
+              let deviceId = DeviceEnumerator.extractDeviceId(from: name) else {
+            result(FlutterError(code: "invalid_camera_name",
+                                message: "Could not extract device ID from camera name",
                                 details: nil))
             return
         }
         UvcCameras.shared.with(deviceId) { controls in
-            let reply: Any
+            var reply: Any?
             do {
                 guard let controls = controls else { throw UvcControls.Failure.unavailable }
-                reply = try controls.set(control, to: value)
-            } catch UvcControls.Failure.unavailable {
-                reply = FlutterError(code: "camera_control_unavailable",
-                                     message: "The camera has no control \(control)", details: nil)
-            } catch UvcControls.Failure.outOfRange {
-                reply = FlutterError(code: "camera_control_out_of_range",
-                                     message: "\(value) is outside the range of \(control)",
-                                     details: nil)
+                reply = try work(controls)
             } catch {
-                reply = FlutterError(code: "camera_control_failed",
-                                     message: "The camera refused \(value) for \(control)",
-                                     details: nil)
+                let failure = error as? ControlFailure
+                let control = failure?.control ?? "of this kind", value = failure?.value ?? 0
+                switch (failure?.cause ?? error) as? UvcControls.Failure {
+                case .unavailable:
+                    reply = FlutterError(code: "camera_control_unavailable",
+                                         message: "The camera has no control \(control)", details: nil)
+                case .outOfRange:
+                    reply = FlutterError(code: "camera_control_out_of_range",
+                                         message: "\(value) is outside the range of \(control)",
+                                         details: nil)
+                default:
+                    reply = FlutterError(code: "camera_control_failed",
+                                         message: "The camera refused \(value) for \(control)",
+                                         details: nil)
+                }
             }
             DispatchQueue.main.async { result(reply) }
         }

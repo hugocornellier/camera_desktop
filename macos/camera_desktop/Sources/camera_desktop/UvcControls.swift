@@ -129,6 +129,16 @@ final class UvcControls {
         return layout
     }
 
+    /// Whether the camera still answers.
+    var answers: Bool {
+        for definition in UvcControls.definitions {
+            if let index = index(of: definition) {
+                return read(definition, UvcControls.getCurrent, index) != nil
+            }
+        }
+        return false
+    }
+
     /// Every control the camera has and answers for.
     func ranges() -> [Range] {
         UvcControls.definitions.compactMap(range)
@@ -159,6 +169,14 @@ final class UvcControls {
 
     /// Sets a control and returns the value the camera then reports.
     func set(_ name: String, to value: Int) throws -> Int {
+        let (definition, index) = try send(name, value)
+        guard let now = read(definition, UvcControls.getCurrent, index) else { throw Failure.refused }
+        return name == UvcControls.autoExposure ? (now & 0b1010 != 0 ? 1 : 0) : now
+    }
+
+    /// Sets a control without asking for it afterwards.
+    @discardableResult
+    func send(_ name: String, _ value: Int) throws -> (Definition, UInt16) {
         guard let definition = UvcControls.definitions.first(where: { $0.name == name }),
               let index = index(of: definition),
               let range = limits[name] ?? range(definition) else { throw Failure.unavailable }
@@ -176,8 +194,7 @@ final class UvcControls {
         }
         let data = (0..<definition.length).map { UInt8(truncatingIfNeeded: raw >> (8 * $0)) }
         guard write(definition, index, data) else { throw Failure.refused }
-        guard let now = read(definition, UvcControls.getCurrent, index) else { throw Failure.refused }
-        return name == UvcControls.autoExposure ? (now & 0b1010 != 0 ? 1 : 0) : now
+        return (definition, index)
     }
 
     /// Writes a value. Some cameras report an error now and then although they
@@ -260,7 +277,8 @@ final class UvcCameras {
 
     private func controls(_ uniqueId: String) -> UvcControls? {
         // One that no longer answers was unplugged, perhaps plugged in again.
-        if let known = cameras[uniqueId], !known.ranges().isEmpty { return known }
+        // (One request: each takes up to a frame's time.)
+        if let known = cameras[uniqueId], known.answers { return known }
         cameras[uniqueId] = nil
         guard let address = UvcCameras.usbAddress(ofUniqueId: uniqueId),
               let device = UsbDevice(location: address.location, vendor: address.vendor,
@@ -273,8 +291,10 @@ final class UvcCameras {
 
 /// A USB device found by where it is plugged in, asked through IOKit.
 final class UsbDevice: UvcTransport {
-    private typealias Interface = UnsafeMutablePointer<UnsafeMutablePointer<IOUSBDeviceInterface>?>
+    private typealias Interface = UnsafeMutablePointer<UnsafeMutablePointer<IOUSBDeviceInterface182>?>
     private let device: Interface
+    /// In milliseconds; answers take up to about 90.
+    private static let timeLimit: UInt32 = 250
 
     init?(location: UInt32, vendor: UInt16, product: UInt16) {
         var iterator: io_iterator_t = 0
@@ -302,7 +322,7 @@ final class UsbDevice: UvcTransport {
 
     private static func open(_ service: io_service_t) -> Interface? {
         // kIOUSBDeviceUserClientTypeID, kIOCFPlugInInterfaceID and
-        // kIOUSBDeviceInterfaceID are C macros that Swift doesn't import.
+        // kIOUSBDeviceInterfaceID182 are C macros that Swift doesn't import.
         func uuid(_ text: String) -> CFUUID { CFUUIDCreateFromString(nil, text as CFString) }
         var plugin: UnsafeMutablePointer<UnsafeMutablePointer<IOCFPlugInInterface>?>?
         var score: Int32 = 0
@@ -315,7 +335,7 @@ final class UsbDevice: UvcTransport {
         let result = withUnsafeMutablePointer(to: &device) {
             $0.withMemoryRebound(to: Optional<LPVOID>.self, capacity: 1) {
                 plugin.pointee?.pointee.QueryInterface(
-                    plugin, CFUUIDGetUUIDBytes(uuid("5C8187D0-9EF3-11D4-8B45-000A27052861")), $0)
+                    plugin, CFUUIDGetUUIDBytes(uuid("152FC496-4891-11D5-9D52-000A27801E86")), $0)
             }
         }
         return result == S_OK ? device : nil
@@ -346,10 +366,13 @@ final class UsbDevice: UvcTransport {
                       _ data: inout [UInt8]) -> Bool {
         let length = UInt16(data.count)
         return data.withUnsafeMutableBytes { bytes in
-            var request = IOUSBDevRequest(
+            // With a time limit: a camera can leave a request without an
+            // answer, and without a limit it would never return.
+            var request = IOUSBDevRequestTO(
                 bmRequestType: type, bRequest: request, wValue: value, wIndex: index,
-                wLength: length, pData: bytes.baseAddress, wLenDone: 0)
-            return device.pointee?.pointee.DeviceRequest(device, &request) == kIOReturnSuccess
+                wLength: length, pData: bytes.baseAddress, wLenDone: 0,
+                noDataTimeout: UsbDevice.timeLimit, completionTimeout: UsbDevice.timeLimit)
+            return device.pointee?.pointee.DeviceRequestTO(device, &request) == kIOReturnSuccess
                 && request.wLenDone == UInt32(length)
         }
     }

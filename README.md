@@ -208,6 +208,8 @@ await plugin.setCameraControl(camera, CameraDesktopControl.autoExposure, 0);
 await plugin.setCameraControl(camera, CameraDesktopControl.exposureTime, 100);
 ```
 
+- **Several at once:** `setCameraControls` sets a map of them without reading them
+  back, for changing quickly between two exposures while the camera runs.
 - **Which controls:** those the camera has, of `CameraDesktopControl`. The list
   is empty for built-in cameras, Continuity Camera, and on Linux and Windows.
 - **Exposure time** is in units of 100 microseconds, so 100 is 10 ms. Turn
