@@ -1336,6 +1336,7 @@ private final class FakeUvcCamera: UvcTransport {
   /// Each write, as unit and selector, and value.
   var writes: [(UInt16, Int)] = []
   var descriptor: [UInt8]
+  var reads = 0
   /// How many of the next writes report an error, and whether they are
   /// carried out all the same.
   var errors = 0, errorsApply = false
@@ -1368,6 +1369,7 @@ private final class FakeUvcCamera: UvcTransport {
   func configurationDescriptor() -> [UInt8]? { descriptor }
 
   func get(_ request: UInt8, value: UInt16, index: UInt16, length: Int) -> [UInt8]? {
+    reads += 1
     let place: [UInt8: Int] = [0x82: 0, 0x83: 1, 0x84: 2, 0x87: 3, 0x81: 4]
     guard let v = values[key(value, index)], let i = place[request] else { return nil }
     return (0..<length).map { UInt8(truncatingIfNeeded: v[i] >> (8 * $0)) }
@@ -1456,6 +1458,16 @@ class UvcControlsTests: XCTestCase {
       }
     }
     XCTAssertTrue(camera.writes.isEmpty)
+  }
+
+  func testAskingWhetherACameraAnswersTakesOneRequest() throws {
+    let camera = FakeUvcCamera()
+    let controls = try XCTUnwrap(UvcControls(transport: camera))
+    camera.reads = 0
+    XCTAssertTrue(controls.answers)
+    XCTAssertEqual(camera.reads, 1)
+    camera.values = [:]  // unplugged
+    XCTAssertFalse(controls.answers)
   }
 
   func testDevicesWithoutVideoControlHaveNoControls() {

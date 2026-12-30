@@ -84,6 +84,25 @@ void main() {
     });
   });
 
+  test('setCameraControls sends them in order', () async {
+    reply((_) => null);
+    await plugin.setCameraControls(camera, {
+      CameraDesktopControl.autoExposure: 0,
+      CameraDesktopControl.exposureTime: 100,
+    });
+    expect(log.single.method, 'setCameraControls');
+    expect(log.single.arguments, {
+      'cameraName': camera.name,
+      'controls': ['autoExposure', 'exposureTime'],
+      'values': [0, 100],
+    });
+    reply((_) => throw PlatformException(code: 'camera_control_failed'));
+    await expectLater(
+      plugin.setCameraControls(camera, {CameraDesktopControl.gain: 5}),
+      throwsA(isA<CameraException>()),
+    );
+  });
+
   test('setCameraControl throws CameraException', () async {
     Matcher fails(String code) =>
         throwsA(isA<CameraException>().having((e) => e.code, 'code', code));
