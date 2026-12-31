@@ -4,17 +4,24 @@
 #include <gst/gst.h>
 
 
+#include <atomic>
+#include <chrono>
 #include <functional>
 #include <map>
 #include <memory>
 #include <string>
 #include <cstdint>
+#include <utility>
+#include <vector>
 
 #include "camera.h"
+#include "camera_control_worker.h"
+#include "camera_controls.h"
 #include "capture_formats.h"
 #include "device_enumerator.h"
 #include "microphones.h"
 #include "pipewire_portal.h"
+#include "v4l2_controls.h"
 
 int64_t camera_desktop_ffi_register_stream_handle(Camera* camera);
 void camera_desktop_ffi_release_stream_handle(int64_t stream_handle);
@@ -26,6 +33,13 @@ struct PluginData {
   int next_camera_id = 1;
   std::unique_ptr<PipeWirePortal> portal;
   bool use_pipewire = false;
+  // The cameras' image controls. Only used on control_worker's thread, which
+  // sets back what was changed when it finishes.
+  std::shared_ptr<camera_controls::Cameras> controls =
+      std::make_shared<camera_controls::Cameras>(
+          camera_controls::V4l2System());
+  camera_controls::Worker control_worker{
+      [controls = controls] { controls->RestoreAll(); }};
 };
 
 #define CAMERA_DESKTOP_PLUGIN(obj) \
@@ -99,6 +113,8 @@ static void handle_get_platform_capabilities(FlMethodCall* method_call) {
   fl_value_set_string_take(result, "supportsVideoBitrateControl",
                            fl_value_new_bool(true));
   fl_value_set_string_take(result, "supportsAudioBitrateControl",
+                           fl_value_new_bool(true));
+  fl_value_set_string_take(result, "supportsCameraControls",
                            fl_value_new_bool(true));
   fl_method_call_respond_success(method_call, result, nullptr);
 }
@@ -183,6 +199,164 @@ static void handle_available_capture_formats(CameraDesktopPlugin* self,
     fl_value_append_take(result, capture_formats::FormatToValue(f));
   }
   fl_method_call_respond_success(method_call, result, nullptr);
+}
+
+// Answers |method_call| on the main thread, from any thread, and drops a
+// reference to it.
+static void respond_on_main_thread(
+    FlMethodCall* method_call, std::function<void(FlMethodCall*)> respond) {
+  struct Response {
+    FlMethodCall* method_call;
+    std::function<void(FlMethodCall*)> respond;
+  };
+  g_idle_add_full(
+      G_PRIORITY_DEFAULT,
+      [](gpointer data) -> gboolean {
+        auto* response = static_cast<Response*>(data);
+        response->respond(response->method_call);
+        g_object_unref(response->method_call);
+        delete response;
+        return G_SOURCE_REMOVE;
+      },
+      new Response{method_call, std::move(respond)}, nullptr);
+}
+
+static void respond_control_error(FlMethodCall* method_call,
+                                  const camera_controls::Error& error) {
+  g_autoptr(FlValue) details = fl_value_new_null();
+  fl_method_call_respond_error(method_call, error.code.c_str(),
+                               error.message.c_str(), details, nullptr);
+}
+
+// The device path in the cameraName argument, of a V4L2 or a PipeWire camera.
+// Empty, with an error as response, for anything else.
+static std::string control_device_of(FlMethodCall* method_call) {
+  FlValue* args = fl_method_call_get_args(method_call);
+  FlValue* name = args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP
+                      ? fl_value_lookup_string(args, "cameraName")
+                      : nullptr;
+  if (name == nullptr || fl_value_get_type(name) != FL_VALUE_TYPE_STRING) {
+    respond_control_error(method_call,
+                          {"invalid_args", "cameraName is required"});
+    return "";
+  }
+  const std::string path = device_path_of(fl_value_get_string(name));
+  if (path.rfind("/dev/", 0) != 0 && path.rfind("pw:", 0) != 0) {
+    respond_control_error(method_call,
+                          {"invalid_camera_name",
+                           "Could not extract device path from camera name"});
+    return "";
+  }
+  return path;
+}
+
+static void handle_camera_controls(CameraDesktopPlugin* self,
+                                   FlMethodCall* method_call) {
+  const std::string path = control_device_of(method_call);
+  if (path.empty()) return;
+  g_object_ref(method_call);
+  self->data->control_worker.Post([controls = self->data->controls, path,
+                                   method_call](const std::atomic<bool>&) {
+    const std::vector<camera_controls::Range> ranges = controls->List(path);
+    respond_on_main_thread(method_call, [ranges](FlMethodCall* call) {
+      g_autoptr(FlValue) result = fl_value_new_list();
+      for (const auto& range : ranges) {
+        FlValue* entry = fl_value_new_map();
+        fl_value_set_string_take(entry, "control",
+                                 fl_value_new_string(range.name.c_str()));
+        fl_value_set_string_take(entry, "minimum",
+                                 fl_value_new_int(range.minimum));
+        fl_value_set_string_take(entry, "maximum",
+                                 fl_value_new_int(range.maximum));
+        fl_value_set_string_take(entry, "step", fl_value_new_int(range.step));
+        fl_value_set_string_take(entry, "defaultValue",
+                                 fl_value_new_int(range.default_value));
+        fl_value_set_string_take(entry, "value",
+                                 fl_value_new_int(range.value));
+        fl_value_append_take(result, entry);
+      }
+      fl_method_call_respond_success(call, result, nullptr);
+    });
+  });
+}
+
+// Sets |values| in order. With |read_back|, responds with what the camera made
+// of the (only) one.
+static void set_camera_controls(
+    CameraDesktopPlugin* self, FlMethodCall* method_call,
+    std::vector<std::pair<std::string, int64_t>> values, bool read_back) {
+  const std::string path = control_device_of(method_call);
+  if (path.empty()) return;
+  g_object_ref(method_call);
+  self->data->control_worker.Post(
+      [controls = self->data->controls, path, method_call,
+       values = std::move(values),
+       read_back](const std::atomic<bool>& closing) {
+        int32_t reported = 0;
+        camera_controls::Error error;
+        const bool done = controls->Set(
+            path, values, [&closing] { return closing.load(); },
+            read_back ? &reported : nullptr, &error);
+        respond_on_main_thread(
+            method_call, [done, read_back, reported, error](FlMethodCall* call) {
+              if (!done) {
+                respond_control_error(call, error);
+                return;
+              }
+              g_autoptr(FlValue) result =
+                  read_back ? fl_value_new_int(reported) : fl_value_new_null();
+              fl_method_call_respond_success(call, result, nullptr);
+            });
+      });
+}
+
+// The argument |name| when it has |type|, or null.
+static FlValue* argument_of(FlMethodCall* method_call, const char* name,
+                            FlValueType type) {
+  FlValue* args = fl_method_call_get_args(method_call);
+  if (args == nullptr || fl_value_get_type(args) != FL_VALUE_TYPE_MAP) {
+    return nullptr;
+  }
+  FlValue* value = fl_value_lookup_string(args, name);
+  return value != nullptr && fl_value_get_type(value) == type ? value : nullptr;
+}
+
+static void handle_set_camera_control(CameraDesktopPlugin* self,
+                                      FlMethodCall* method_call) {
+  FlValue* control = argument_of(method_call, "control", FL_VALUE_TYPE_STRING);
+  FlValue* value = argument_of(method_call, "value", FL_VALUE_TYPE_INT);
+  if (control == nullptr || value == nullptr) {
+    respond_control_error(method_call,
+                          {"invalid_args", "Missing control or value"});
+    return;
+  }
+  set_camera_controls(
+      self, method_call,
+      {{fl_value_get_string(control), fl_value_get_int(value)}}, true);
+}
+
+static void handle_set_camera_controls(CameraDesktopPlugin* self,
+                                       FlMethodCall* method_call) {
+  FlValue* names = argument_of(method_call, "controls", FL_VALUE_TYPE_LIST);
+  FlValue* values = argument_of(method_call, "values", FL_VALUE_TYPE_LIST);
+  bool valid = names != nullptr && values != nullptr &&
+               fl_value_get_length(names) == fl_value_get_length(values);
+  std::vector<std::pair<std::string, int64_t>> list;
+  for (size_t i = 0; valid && i < fl_value_get_length(names); i++) {
+    FlValue* name = fl_value_get_list_value(names, i);
+    FlValue* value = fl_value_get_list_value(values, i);
+    valid = fl_value_get_type(name) == FL_VALUE_TYPE_STRING &&
+            fl_value_get_type(value) == FL_VALUE_TYPE_INT;
+    if (valid) {
+      list.emplace_back(fl_value_get_string(name), fl_value_get_int(value));
+    }
+  }
+  if (!valid) {
+    respond_control_error(method_call,
+                          {"invalid_args", "Missing controls or values"});
+    return;
+  }
+  set_camera_controls(self, method_call, std::move(list), false);
 }
 
 static void handle_available_microphones(FlMethodCall* method_call) {
@@ -498,9 +672,24 @@ static void handle_dispose(CameraDesktopPlugin* self,
   g_info("[camera_desktop] handle_dispose: camera_id=%d", camera_id);
   auto it = self->data->cameras.find(camera_id);
   if (it != self->data->cameras.end()) {
+    const std::string path = it->second->config().device_path;
     camera_desktop_ffi_release_handles_for_camera(it->second.get());
     it->second->Dispose();
     self->data->cameras.erase(it);
+    if (self->data->control_worker.started()) {
+      // Responds once the camera's controls are set back.
+      g_object_ref(method_call);
+      self->data->control_worker.Post(
+          [controls = self->data->controls, path,
+           method_call](const std::atomic<bool>&) {
+            controls->Restore(path);
+            respond_on_main_thread(method_call, [](FlMethodCall* call) {
+              g_autoptr(FlValue) result = fl_value_new_null();
+              fl_method_call_respond_success(call, result, nullptr);
+            });
+          });
+      return;
+    }
   }
   fl_method_call_respond_success(method_call, fl_value_new_null(), nullptr);
 }
@@ -522,6 +711,12 @@ static void camera_desktop_plugin_handle_method_call(
     handle_available_capture_formats(self, method_call);
   } else if (strcmp(method, "availableMicrophones") == 0) {
     handle_available_microphones(method_call);
+  } else if (strcmp(method, "cameraControls") == 0) {
+    handle_camera_controls(self, method_call);
+  } else if (strcmp(method, "setCameraControl") == 0) {
+    handle_set_camera_control(self, method_call);
+  } else if (strcmp(method, "setCameraControls") == 0) {
+    handle_set_camera_controls(self, method_call);
   } else if (strcmp(method, "create") == 0) {
     handle_create(self, method_call);
   } else if (strcmp(method, "initialize") == 0) {
@@ -566,6 +761,13 @@ static void camera_desktop_plugin_dispose(GObject* object) {
     for (auto& pair : self->data->cameras) {
       camera_desktop_ffi_release_handles_for_camera(pair.second.get());
       pair.second->Dispose();
+    }
+    // Sets the cameras' controls back. Wait for it, but not forever for a
+    // camera that hangs. When the app closes without getting here, the worker's
+    // exit handler does this.
+    if (!self->data->control_worker.Finish(std::chrono::seconds(5))) {
+      g_info("[camera_desktop] A camera did not answer, its controls may not "
+             "be set back");
     }
     delete self->data;
     self->data = nullptr;

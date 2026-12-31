@@ -14,6 +14,7 @@ list(APPEND PLUGIN_SOURCES
   "microphones.cc"
   "photo_handler.cc"
   "record_handler.cc"
+  "v4l2_controls.cc"
   "image_stream_ffi.cc"
   "pipewire_portal.cc"
 )
@@ -45,6 +46,10 @@ pkg_check_modules(GSTREAMER REQUIRED
 )
 target_include_directories(${PLUGIN_NAME} PRIVATE ${GSTREAMER_INCLUDE_DIRS})
 target_link_libraries(${PLUGIN_NAME} PRIVATE ${GSTREAMER_LIBRARIES})
+
+# The camera controls run on a std::thread.
+find_package(Threads REQUIRED)
+target_link_libraries(${PLUGIN_NAME} PRIVATE Threads::Threads)
 
 set(camera_desktop_bundled_libraries
   ""
