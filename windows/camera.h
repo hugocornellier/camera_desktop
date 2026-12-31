@@ -58,7 +58,8 @@ class Camera : public std::enable_shared_from_this<Camera> {
   Camera(int camera_id, flutter::TextureRegistrar* texture_registrar,
          flutter::MethodChannel<flutter::EncodableValue>* channel,
          CameraConfig config,
-         PlatformTaskPoster platform_task_poster);
+         PlatformTaskPoster platform_task_poster,
+         std::function<void()> restore_controls);
   ~Camera();
 
   int64_t RegisterTexture();
@@ -157,6 +158,9 @@ class Camera : public std::enable_shared_from_this<Camera> {
   flutter::TextureRegistrar*                           texture_registrar_;
   flutter::MethodChannel<flutter::EncodableValue>*     channel_;
   PlatformTaskPoster                                   platform_task_poster_;
+  // Sets the controls the app changed (setCameraControl) back, and waits for
+  // it. Called at dispose.
+  std::function<void()>                                restore_controls_;
   std::shared_ptr<CameraTexture>                       texture_;
   // Guards texture_ against concurrent teardown: preview samples arrive on an
   // MF callback thread and touch texture_, while DisposeInternal frees it on

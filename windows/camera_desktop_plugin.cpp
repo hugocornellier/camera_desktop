@@ -12,7 +12,10 @@
 #include <string>
 #include <thread>
 #include <cstdint>
+#include <utility>
+#include <vector>
 
+#include "camera_control_device.h"
 #include "capture_formats.h"
 #include "device_enumerator.h"
 #include "logging.h"
@@ -44,20 +47,38 @@ TaskDispatcher::TaskDispatcher() {
            " hwnd=" + (hwnd_ ? "ok" : "FAILED"));
 }
 
-TaskDispatcher::~TaskDispatcher() {
-  if (hwnd_) {
-    DestroyWindow(hwnd_);
-    hwnd_ = nullptr;
-  }
-}
-
 struct TaskDispatcherItem {
   std::function<void()> task;
   std::string tag;
   DWORD caller_thread_id;
 };
 
+TaskDispatcher::~TaskDispatcher() = default;
+
+void TaskDispatcher::Close() {
+  HWND hwnd = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(mutex_);
+    std::swap(hwnd, hwnd_);
+  }
+  if (!hwnd) return;
+  MSG msg;
+  bool quit = false;
+  int exit_code = 0;
+  while (PeekMessage(&msg, hwnd, kWmTask, kWmTask, PM_REMOVE)) {
+    if (msg.message == WM_QUIT) {  // The app's: comes whatever is asked for.
+      quit = true;
+      exit_code = static_cast<int>(msg.wParam);
+      continue;
+    }
+    delete reinterpret_cast<TaskDispatcherItem*>(msg.lParam);
+  }
+  if (quit) PostQuitMessage(exit_code);
+  DestroyWindow(hwnd);
+}
+
 void TaskDispatcher::Post(std::function<void()> task, const char* tag) {
+  std::lock_guard<std::mutex> lk(mutex_);
   if (!hwnd_) {
     DebugLog("TaskDispatcher::Post DROPPED (no hwnd) tag=" +
              std::string(tag ? tag : "?") +
@@ -141,11 +162,17 @@ CameraDesktopPlugin::CameraDesktopPlugin(
     std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel)
     : registrar_(registrar),
       channel_(std::move(channel)),
-      task_dispatcher_(std::make_unique<TaskDispatcher>()) {}
+      task_dispatcher_(std::make_shared<TaskDispatcher>()),
+      control_worker_(std::make_unique<camera_controls::Worker>(
+          camera_controls::Worker::System{
+              &camera_controls::OpenDevice,
+              [] { CoInitializeEx(nullptr, COINIT_MULTITHREADED); },
+              [] { CoUninitialize(); }})) {}
 
 CameraDesktopPlugin::~CameraDesktopPlugin() {
-  shutting_down_ = true;
   instance_ = nullptr;
+  // The engine is gone already: nothing may be answered from here on.
+  control_worker_->CancelRequests();
   {
     std::lock_guard<std::mutex> lk(cameras_mutex_);
     for (auto& [id, camera] : cameras_) {
@@ -154,6 +181,9 @@ CameraDesktopPlugin::~CameraDesktopPlugin() {
     }
     cameras_.clear();
   }
+  // Waits until every camera control the app changed is set back.
+  control_worker_->Close();
+  task_dispatcher_->Close();
   MFShutdown();
   if (should_co_uninitialize_) {
     CoUninitialize();
@@ -184,6 +214,12 @@ void CameraDesktopPlugin::HandleMethodCall(
     result->Success(flutter::EncodableValue(true));
   } else if (method == "availableCaptureFormats") {
     HandleAvailableCaptureFormats(safe_args, std::move(result));
+  } else if (method == "cameraControls") {
+    HandleCameraControls(safe_args, std::move(result));
+  } else if (method == "setCameraControl") {
+    HandleSetCameraControl(safe_args, std::move(result));
+  } else if (method == "setCameraControls") {
+    HandleSetCameraControls(safe_args, std::move(result));
   } else if (method == "create") {
     HandleCreate(safe_args, std::move(result));
   } else if (method == "initialize") {
@@ -292,6 +328,8 @@ void CameraDesktopPlugin::HandleGetPlatformCapabilities(
        flutter::EncodableValue(true)},
       {flutter::EncodableValue("supportsAudioBitrateControl"),
        flutter::EncodableValue(true)},
+      {flutter::EncodableValue("supportsCameraControls"),
+       flutter::EncodableValue(true)},
   }));
 }
 
@@ -354,6 +392,158 @@ void CameraDesktopPlugin::HandleAvailableCaptureFormats(
     }
     CoUninitialize();
   }).detach();
+}
+
+namespace {
+
+// An integer from Dart, or false.
+bool IntegerValue(const flutter::EncodableValue& value, int64_t* out) {
+  if (const int32_t* small_value = std::get_if<int32_t>(&value)) {
+    *out = *small_value;
+    return true;
+  }
+  if (const int64_t* large_value = std::get_if<int64_t>(&value)) {
+    *out = *large_value;
+    return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+void CameraDesktopPlugin::RunControlWork(
+    const flutter::EncodableMap& args,
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result,
+    ControlWork work) {
+  auto name_it = args.find(flutter::EncodableValue("cameraName"));
+  const std::string* camera_name =
+      name_it == args.end() ? nullptr
+                            : std::get_if<std::string>(&name_it->second);
+  if (!camera_name) {
+    result->Error("invalid_args", "cameraName is required");
+    return;
+  }
+  const std::wstring symbolic_link =
+      DeviceEnumerator::FindSymbolicLink(*camera_name);
+  if (symbolic_link.empty()) {
+    result->Error("camera_not_found", "Could not find camera: " + *camera_name);
+    return;
+  }
+  std::shared_ptr<flutter::MethodResult<flutter::EncodableValue>>
+      shared_result = std::move(result);
+  control_worker_->Run(
+      symbolic_link,
+      [shared_result, work = std::move(work), dispatcher = task_dispatcher_](
+          camera_controls::CameraControls& controls,
+          camera_controls::Device* device) {
+        flutter::EncodableValue reply;
+        const camera_controls::Error error = work(controls, device, &reply);
+        dispatcher->Post([shared_result, reply, error]() {
+          if (error.code.empty()) {
+            shared_result->Success(reply);
+          } else {
+            shared_result->Error(error.code, error.message);
+          }
+        }, "cameraControls");
+      });
+}
+
+void CameraDesktopPlugin::HandleCameraControls(
+    const flutter::EncodableMap& args,
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  RunControlWork(
+      args, std::move(result),
+      [](camera_controls::CameraControls&, camera_controls::Device* device,
+         flutter::EncodableValue* reply) -> camera_controls::Error {
+        flutter::EncodableList list;
+        if (device) {
+          for (const auto& control :
+               camera_controls::CameraControls::List(*device)) {
+            list.push_back(flutter::EncodableValue(flutter::EncodableMap{
+                {flutter::EncodableValue("control"),
+                 flutter::EncodableValue(control.name)},
+                {flutter::EncodableValue("minimum"),
+                 flutter::EncodableValue(control.minimum)},
+                {flutter::EncodableValue("maximum"),
+                 flutter::EncodableValue(control.maximum)},
+                {flutter::EncodableValue("step"),
+                 flutter::EncodableValue(control.step)},
+                {flutter::EncodableValue("defaultValue"),
+                 flutter::EncodableValue(control.default_value)},
+                {flutter::EncodableValue("value"),
+                 flutter::EncodableValue(control.value)},
+            }));
+          }
+        }
+        *reply = flutter::EncodableValue(list);
+        return {};
+      });
+}
+
+void CameraDesktopPlugin::HandleSetCameraControl(
+    const flutter::EncodableMap& args,
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  const auto control_it = args.find(flutter::EncodableValue("control"));
+  const auto value_it = args.find(flutter::EncodableValue("value"));
+  const std::string* control =
+      control_it == args.end() ? nullptr
+                               : std::get_if<std::string>(&control_it->second);
+  int64_t value = 0;
+  if (!control || value_it == args.end() ||
+      !IntegerValue(value_it->second, &value)) {
+    result->Error("invalid_args", "Missing control or value");
+    return;
+  }
+  RunControlWork(
+      args, std::move(result),
+      [name = *control, value](camera_controls::CameraControls& controls,
+                               camera_controls::Device* device,
+                               flutter::EncodableValue* reply) {
+        int32_t reported = 0;
+        camera_controls::Error error =
+            controls.Set(device, name, value, &reported);
+        *reply = flutter::EncodableValue(reported);
+        return error;
+      });
+}
+
+void CameraDesktopPlugin::HandleSetCameraControls(
+    const flutter::EncodableMap& args,
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  const auto names_it = args.find(flutter::EncodableValue("controls"));
+  const auto values_it = args.find(flutter::EncodableValue("values"));
+  const flutter::EncodableList* names =
+      names_it == args.end()
+          ? nullptr
+          : std::get_if<flutter::EncodableList>(&names_it->second);
+  const flutter::EncodableList* values =
+      values_it == args.end()
+          ? nullptr
+          : std::get_if<flutter::EncodableList>(&values_it->second);
+  std::vector<std::pair<std::string, int64_t>> settings;
+  bool valid = names && values && names->size() == values->size();
+  for (size_t i = 0; valid && i < names->size(); ++i) {
+    const std::string* name = std::get_if<std::string>(&(*names)[i]);
+    int64_t value = 0;
+    valid = name && IntegerValue((*values)[i], &value);
+    if (valid) settings.emplace_back(*name, value);
+  }
+  if (!valid) {
+    result->Error("invalid_args", "Missing controls or values");
+    return;
+  }
+  RunControlWork(
+      args, std::move(result),
+      [settings](camera_controls::CameraControls& controls,
+                 camera_controls::Device* device,
+                 flutter::EncodableValue*) -> camera_controls::Error {
+        for (const auto& [name, value] : settings) {
+          const camera_controls::Error error =
+              controls.Set(device, name, value, nullptr);
+          if (!error.code.empty()) return error;
+        }
+        return {};
+      });
 }
 
 void CameraDesktopPlugin::HandleCreate(
@@ -452,17 +642,22 @@ void CameraDesktopPlugin::HandleCreate(
 
   int camera_id = next_camera_id_++;
   DebugLog("HandleCreate: assigning camera_id=" + std::to_string(camera_id));
-  TaskDispatcher* dispatcher = task_dispatcher_.get();
-  Camera::PlatformTaskPoster poster = [dispatcher](std::function<void()> task,
-                                                    const char* tag) {
+  Camera::PlatformTaskPoster poster = [dispatcher = task_dispatcher_](
+                                          std::function<void()> task,
+                                          const char* tag) {
     dispatcher->Post(std::move(task), tag);
+  };
+  // The plugin waits for every camera's dispose before it frees the worker.
+  auto restore_controls = [worker = control_worker_.get(), symbolic_link]() {
+    worker->Restore(symbolic_link);
   };
   auto camera = std::make_shared<Camera>(
       camera_id,
       registrar_->texture_registrar(),
       channel_.get(),
       config,
-      std::move(poster));
+      std::move(poster),
+      std::move(restore_controls));
 
   int64_t texture_id = camera->RegisterTexture();
   if (texture_id < 0) {
@@ -508,7 +703,6 @@ std::shared_ptr<Camera> CameraDesktopPlugin::FindCamera(
 }
 
 void CameraDesktopPlugin::EraseCameraAfterDispose(int camera_id) {
-  if (shutting_down_) return;
   std::lock_guard<std::mutex> lk(cameras_mutex_);
   auto it = cameras_.find(camera_id);
   if (it != cameras_.end() && it->second->IsDisposedOrDisposing()) {
@@ -672,14 +866,20 @@ void CameraDesktopPlugin::HandleDispose(
     }
     if (camera) {
       camera_desktop_ffi_release_handles_for_camera(camera.get());
-      camera->DisposeAsync([camera_id]() {
-        DebugLog("HandleDispose: async dispose complete for camera_id=" +
-                 std::to_string(camera_id));
-        auto* plugin = CameraDesktopPlugin::instance();
-        if (plugin) {
-          plugin->EraseCameraAfterDispose(camera_id);
-        }
-      });
+      // Answers when the camera is closed and its controls are set back. The
+      // dispatcher runs nothing once the plugin is gone.
+      std::shared_ptr<flutter::MethodResult<flutter::EncodableValue>>
+          shared_result = std::move(result);
+      camera->DisposeAsync(
+          [this, camera_id, shared_result, dispatcher = task_dispatcher_]() {
+            dispatcher->Post([this, camera_id, shared_result]() {
+              DebugLog("HandleDispose: async dispose complete for camera_id=" +
+                       std::to_string(camera_id));
+              EraseCameraAfterDispose(camera_id);
+              shared_result->Success(flutter::EncodableValue(nullptr));
+            }, "disposed");
+          });
+      return;
     } else {
       DebugLog("HandleDispose: camera_id=" + std::to_string(camera_id) +
                " not found (already disposed?)");

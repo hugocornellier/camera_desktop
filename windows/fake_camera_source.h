@@ -7,7 +7,8 @@
 // capture format test), and, when CAMERA_DESKTOP_FAKE_CAMERA_LARGE_SIZES=1
 // at run time, NV12 sizes up to 5000x4000 (for the resolution preset test).
 // It delivers frames in the encoding and at the rate of the selected media
-// type. Compiled into the plugin only when the
+// type, and has camera controls (exposure, gain, white balance and so on)
+// that change no picture, but keep what they are set to. Compiled into the plugin only when the
 // CAMERA_DESKTOP_FAKE_CAMERA environment variable is set at build time (see
 // CMakeLists.txt); release builds never contain it.
 

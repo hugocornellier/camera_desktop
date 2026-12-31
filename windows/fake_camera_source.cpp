@@ -8,6 +8,7 @@
 #include <mfapi.h>
 #include <mferror.h>
 #include <objidl.h>
+#include <strmif.h>
 #include <wincodec.h>
 #include <wrl/client.h>
 #include <wrl/implements.h>
@@ -486,24 +487,146 @@ class FakeCameraStream
 // set it back.
 std::atomic<LONG> g_auto_exposure_priority{1};
 
-// Appends "auto exposure priority set to N" to the file named by
-// CAMERA_DESKTOP_FAKE_CAMERA_CONTROL_LOG, if set, so CI can check the plugin
-// set the control back (the app's stderr doesn't reach `flutter test`).
-void RecordAutoExposurePriority(LONG value) {
+// Appends |text| to the file named by the environment variable |name|, if
+// set, so a test can check what the plugin set (the app's stderr doesn't reach
+// `flutter test`).
+void Record(const wchar_t* name, const std::string& text) {
   wchar_t path[MAX_PATH] = {};
-  DWORD n = GetEnvironmentVariableW(L"CAMERA_DESKTOP_FAKE_CAMERA_CONTROL_LOG",
-                                    path, MAX_PATH);
+  DWORD n = GetEnvironmentVariableW(name, path, MAX_PATH);
   if (n == 0 || n >= MAX_PATH) return;
-  HANDLE file = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
+  HANDLE file = CreateFileW(path, FILE_APPEND_DATA,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                             OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (file == INVALID_HANDLE_VALUE) return;
-  const std::string line =
-      "auto exposure priority set to " + std::to_string(value) + "\n";
+  const std::string line = text + "\n";
   DWORD written = 0;
   WriteFile(file, line.data(), static_cast<DWORD>(line.size()), &written,
             nullptr);
   CloseHandle(file);
 }
+
+// The fake camera's IAMCameraControl and IAMVideoProcAmp, with the ranges of a
+// common UVC webcam. Kept for the process, like the auto exposure priority.
+struct FakeControl {
+  const char* name;
+  bool is_camera_control;
+  long property;
+  long minimum, maximum, step, default_value, caps;
+  long value, flags;
+};
+constexpr long kAutoFlag = CameraControl_Flags_Auto;      // Also VideoProcAmp's.
+constexpr long kManualFlag = CameraControl_Flags_Manual;  // Likewise.
+std::mutex g_controls_mutex;
+FakeControl g_controls[] = {
+    {"exposure", true, CameraControl_Exposure, -11, -2, 1, -5,
+     kAutoFlag | kManualFlag, -6, kAutoFlag},
+    {"gain", false, VideoProcAmp_Gain, 0, 255, 1, 0, kManualFlag, 64,
+     kManualFlag},
+    {"brightness", false, VideoProcAmp_Brightness, -64, 64, 1, 0, kManualFlag,
+     3, kManualFlag},
+    {"sharpness", false, VideoProcAmp_Sharpness, 0, 100, 25, 50, kManualFlag,
+     75, kManualFlag},
+    {"backlight", false, VideoProcAmp_BacklightCompensation, 0, 1, 1, 0,
+     kManualFlag, 1, kManualFlag},
+    {"white balance", false, VideoProcAmp_WhiteBalance, 2800, 6500, 10, 4600,
+     kAutoFlag | kManualFlag, 5000, kAutoFlag},
+};
+
+FakeControl* FindControl(bool is_camera_control, long property) {
+  for (FakeControl& control : g_controls) {
+    if (control.is_camera_control == is_camera_control &&
+        control.property == property) {
+      return &control;
+    }
+  }
+  return nullptr;
+}
+
+HRESULT GetControlRange(bool is_camera_control, long property, long* minimum,
+                        long* maximum, long* step, long* default_value,
+                        long* caps) {
+  if (!minimum || !maximum || !step || !default_value || !caps) {
+    return E_POINTER;
+  }
+  std::lock_guard<std::mutex> lk(g_controls_mutex);
+  const FakeControl* control = FindControl(is_camera_control, property);
+  if (!control) return HRESULT_FROM_WIN32(ERROR_SET_NOT_FOUND);
+  *minimum = control->minimum;
+  *maximum = control->maximum;
+  *step = control->step;
+  *default_value = control->default_value;
+  *caps = control->caps;
+  return S_OK;
+}
+
+HRESULT GetControl(bool is_camera_control, long property, long* value,
+                   long* flags) {
+  if (!value || !flags) return E_POINTER;
+  std::lock_guard<std::mutex> lk(g_controls_mutex);
+  const FakeControl* control = FindControl(is_camera_control, property);
+  if (!control) return HRESULT_FROM_WIN32(ERROR_SET_NOT_FOUND);
+  *value = control->value;
+  *flags = control->flags;
+  return S_OK;
+}
+
+// Records "NAME VALUE" or "NAME auto" in the file named by
+// CAMERA_DESKTOP_FAKE_CAMERA_CONTROLS_LOG.
+HRESULT SetControl(bool is_camera_control, long property, long value,
+                   long flags) {
+  std::lock_guard<std::mutex> lk(g_controls_mutex);
+  FakeControl* control = FindControl(is_camera_control, property);
+  if (!control) return HRESULT_FROM_WIN32(ERROR_SET_NOT_FOUND);
+  if (value < control->minimum || value > control->maximum ||
+      (value - control->minimum) % control->step != 0 ||
+      (flags != kAutoFlag && flags != kManualFlag) ||
+      (flags & control->caps) == 0) {
+    return E_INVALIDARG;
+  }
+  control->flags = flags;
+  // The camera chooses the value itself in the automatic mode.
+  if (flags == kManualFlag) control->value = value;
+  const std::string text =
+      std::string(control->name) + " " +
+      (flags == kAutoFlag ? "auto" : std::to_string(value));
+  DebugLog("FakeCamera: " + text);
+  Record(L"CAMERA_DESKTOP_FAKE_CAMERA_CONTROLS_LOG", text);
+  return S_OK;
+}
+
+// IAMCameraControl or IAMVideoProcAmp of a source. Objects of their own, as
+// one class can't tell the two apart: they have the same methods.
+template <typename Interface, bool kIsCameraControl>
+class FakeControls : public RuntimeClass<RuntimeClassFlags<ClassicCom>,
+                                         Interface> {
+ public:
+  explicit FakeControls(IMFMediaSource* source) : source_(source) {}
+
+  STDMETHODIMP GetRange(long property, long* minimum, long* maximum,
+                        long* step, long* default_value,
+                        long* caps) override {
+    RETURN_IF_FAILED(CheckOpen());
+    return GetControlRange(kIsCameraControl, property, minimum, maximum, step,
+                           default_value, caps);
+  }
+  STDMETHODIMP Set(long property, long setting, long flags) override {
+    RETURN_IF_FAILED(CheckOpen());
+    return SetControl(kIsCameraControl, property, setting, flags);
+  }
+  STDMETHODIMP Get(long property, long* setting, long* flags) override {
+    RETURN_IF_FAILED(CheckOpen());
+    return GetControl(kIsCameraControl, property, setting, flags);
+  }
+
+ private:
+  // MF_E_SHUTDOWN once the source is shut down.
+  HRESULT CheckOpen() {
+    DWORD characteristics = 0;
+    return source_->GetCharacteristics(&characteristics);
+  }
+
+  ComPtr<IMFMediaSource> source_;
+};
 
 class FakeCameraSource
     : public RuntimeClass<RuntimeClassFlags<ClassicCom>,
@@ -511,6 +634,19 @@ class FakeCameraSource
                                           IMFMediaEventGenerator>,
                           IKsControl> {
  public:
+  // Adds IAMCameraControl and IAMVideoProcAmp.
+  STDMETHODIMP QueryInterface(REFIID riid, void** object) override {
+    if (object && IsEqualIID(riid, __uuidof(IAMCameraControl))) {
+      return Make<FakeControls<IAMCameraControl, true>>(this).CopyTo(
+          reinterpret_cast<IAMCameraControl**>(object));
+    }
+    if (object && IsEqualIID(riid, __uuidof(IAMVideoProcAmp))) {
+      return Make<FakeControls<IAMVideoProcAmp, false>>(this).CopyTo(
+          reinterpret_cast<IAMVideoProcAmp**>(object));
+    }
+    return RuntimeClass::QueryInterface(riid, object);
+  }
+
   HRESULT Init() {
     std::lock_guard<std::mutex> lk(mu_);
     RETURN_IF_FAILED(MFCreateEventQueue(&queue_));
@@ -711,7 +847,9 @@ class FakeCameraSource
       g_auto_exposure_priority.store(control->Value);
       DebugLog("FakeCamera: auto exposure priority set to " +
                std::to_string(control->Value));
-      RecordAutoExposurePriority(control->Value);
+      Record(L"CAMERA_DESKTOP_FAKE_CAMERA_CONTROL_LOG",
+             "auto exposure priority set to " +
+                 std::to_string(control->Value));
       return S_OK;
     }
     return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
