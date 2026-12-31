@@ -30,13 +30,13 @@ Add `camera_desktop` alongside `camera` in your `pubspec.yaml`:
 ```yaml
 dependencies:
   camera: ^0.12.0
-  camera_desktop: ^3.1.0
+  camera_desktop: ^3.2.0
 ```
 
 One package covers all three platforms. Needs Flutter 3.41+ (Dart 3.11+) and
 macOS 10.15+. Then do the [platform setup](#platform-specific-setup).
 
-## Usage
+## Quick Start
 
 Use the standard `camera` package API:
 
@@ -61,13 +61,31 @@ final video = await controller.stopVideoRecording();
 await controller.dispose();
 ```
 
+## Features
+
+| Feature | Linux | macOS | Windows |
+|---------|-------|-------|---------|
+| Camera enumeration | Yes | Yes | Yes |
+| Live preview | Yes | Yes | Yes |
+| Photo capture | Yes | Yes | Yes |
+| Video recording | Yes | Yes | Yes |
+| Image streaming | Yes | Yes | Yes |
+| Audio recording | Yes | Yes | Yes |
+| Microphone selection | Yes | Yes | Yes |
+| Resolution presets | Yes | Yes | Yes |
+| Custom FPS | Yes | Yes | Yes |
+| Video bitrate control | Yes | Yes | Yes |
+| Audio bitrate control | Yes | Yes | Yes |
+| Mirror control | Yes | Yes | Yes |
+| Exposure, gain and other image controls | Yes | Yes | Yes |
+
+## Advanced Settings
+
 - **Files** are `.jpg` and `.mp4` in the system's temp folder. Move the ones you
   keep.
 - **Sound** is recorded by default. Pass `enableAudio: false` for none.
 - **Camera names** look like `FaceTime HD Camera (device id)`. Show users the
   part before the last ` (`.
-
-### Advanced Settings
 
 `CameraController` takes optional `fps`, `videoBitrate` and
 `audioBitrate`:
@@ -102,7 +120,7 @@ plugin.setCameraSettings(
 
 Each call replaces the camera's previous settings. Pass `null` to reset them.
 
-#### Resolution presets
+### Resolution presets
 
 Presets are the same on Linux, macOS and Windows:
 
@@ -123,19 +141,19 @@ Presets are the same on Linux, macOS and Windows:
   `activeCaptureFormat`, not from the preset.
 - To pick an exact format, see [Capture formats](#capture-formats).
 
-#### Frame rate
+### Frame rate
 
 `fps` sets the camera's rate and the recording's. It never changes the size.
 
 - **Unsupported rate:** the next lower supported one is used, or the lowest if
   there is none. 60 on a 30 fps camera gives 30.
 - **It is a maximum.** Many cameras slow down in dim light. To prevent that, see
-  below.
+  [below](#holding-the-rate-in-dim-light).
 - **Windows:** rates are the camera's own, so 30 can mean 29.97. Without `fps`,
   the highest rate is used.
 - **Linux:** frames are dropped to match `fps` (5 to 60, default 30).
 
-##### Holding the rate in dim light
+#### Holding the rate in dim light
 
 `fixedFrameRate: true` keeps the rate; frames get darker instead. Use it for
 motion analysis or constant frame rate recording. Not every camera can, so check
@@ -152,7 +170,7 @@ final held = plugin.isFrameRateFixed(controller.cameraId);
   The control is restored on dispose. If the app is killed first, it stays off
   until the camera is unplugged.
 
-#### Capture formats
+### Capture formats
 
 Choose an exact size, encoding and frame rate instead of a preset:
 
@@ -196,9 +214,9 @@ final active = plugin.activeCaptureFormat(controller.cameraId);
 | Windows | `YUY2`, `NV12`, `MJPG`, `RGB32`, ... | Media Foundation subtypes. |
 | Linux | `YUYV`, `MJPG`, `NV12`, ... | V4L2 formats. Only those the plugin can capture (raw and motion JPEG) are listed. |
 
-#### Exposure, gain and other image controls
+### Exposure, gain and other image controls
 
-On macOS, for USB cameras:
+Read and set the camera's own controls, before it starts or while it runs:
 
 ```dart
 for (final c in await plugin.cameraControls(camera)) {
@@ -211,15 +229,21 @@ await plugin.setCameraControl(camera, CameraDesktopControl.exposureTime, 100);
 - **Several at once:** `setCameraControls` sets a map of them without reading them
   back, for changing quickly between two exposures while the camera runs.
 - **Which controls:** those the camera has, of `CameraDesktopControl`. The list
-  is empty for built-in cameras, Continuity Camera, and on Linux and Windows.
+  is empty for a camera without any.
+- **macOS:** USB cameras only, not built-in ones or Continuity Camera. Sandboxed
+  apps need the `com.apple.security.device.usb` [entitlement](#macos).
+- **Linux:** V4L2 cameras. Not PipeWire cameras (`pw:` in the name).
+- **Windows:** cameras whose driver has these controls.
 - **Exposure time** is in units of 100 microseconds, so 100 is 10 ms. Turn
-  `autoExposure` off first; many cameras refuse a time while it is on.
-- **Sandboxed apps** need the `com.apple.security.device.usb` entitlement.
-  Without it the list is empty.
-- **Restored on dispose**, and when the app closes. If the app is killed first,
-  the values stay until the camera is unplugged.
+  `autoExposure` off first: while it is on, a time is refused. The same goes for
+  `whiteBalanceTemperature` and `autoWhiteBalance`. On Windows, times are powers
+  of two of a second (1/64, 1/128), and the nearest one is used.
+- **Restored on dispose**, and when the app closes. If the app is killed or ends
+  with `exit()`, the values stay until the camera is unplugged. On Windows, wait
+  for the camera's `dispose()` before `ServicesBinding.instance.exitApplication`,
+  which skips this too.
 
-#### Microphones
+### Microphones
 
 Recordings use the system's default microphone. To choose another:
 
@@ -244,7 +268,7 @@ plugin.setCameraSettings(
 - **Save the `id`, show the `name`.** Ids are stable; names can repeat.
 - **Linux with ALSA alone:** no microphone is marked as the default.
 
-### Errors
+## Errors
 
 Failed calls throw a `CameraException`. Check its `code`:
 
@@ -254,6 +278,7 @@ Failed calls throw a `CameraException`. Check its `code`:
 | `no_camera`, `camera_not_found` | The camera is gone (macOS; Linux and Windows). |
 | `initialization_failed`, `initialization_timeout`, `input_failed`, `output_failed` | The camera could not start. It may be in use. |
 | `capture_format_unavailable`, `capture_format_unsupported`, `capture_format_failed` | See [Capture formats](#capture-formats). |
+| `camera_control_unavailable`, `camera_control_out_of_range`, `camera_control_failed` | The camera lacks the [control](#exposure-gain-and-other-image-controls), or refused the value. |
 | `microphone_unavailable` | See [Microphones](#microphones). |
 | `not_running`, `no_frame`, `capture_failed` | No photo could be taken. |
 | `recording_failed`, `recording_setup_failed`, `recording_start_failed`, `recording_stop_failed` | The recording failed. On Linux, often a missing [package](#linux). |
@@ -308,6 +333,9 @@ For sandboxed apps, add to your entitlements:
 <true/>
 <key>com.apple.security.device.audio-input</key>
 <true/>
+<!-- Only to set the image controls of USB cameras -->
+<key>com.apple.security.device.usb</key>
+<true/>
 ```
 
 - The camera prompt appears at `initialize()`.
@@ -318,23 +346,6 @@ For sandboxed apps, add to your entitlements:
 
 Nothing to install. If Windows blocks microphone access, `initialize()` fails
 unless `enableAudio` is false.
-
-## Features
-
-| Feature | Linux | macOS | Windows |
-|---------|-------|-------|---------|
-| Camera enumeration | Yes | Yes | Yes |
-| Live preview | Yes | Yes | Yes |
-| Photo capture | Yes | Yes | Yes |
-| Video recording | Yes | Yes | Yes |
-| Image streaming | Yes | Yes | Yes |
-| Audio recording | Yes | Yes | Yes |
-| Microphone selection | Yes | Yes | Yes |
-| Resolution presets | Yes | Yes | Yes |
-| Custom FPS | Yes | Yes | Yes |
-| Video bitrate control | Yes | Yes | Yes |
-| Audio bitrate control | Yes | Yes | Yes |
-| Mirror control | Yes | Yes | Yes |
 
 ## Mirror / Flip Behavior
 
@@ -443,7 +454,7 @@ Check at runtime which controls to show:
 final caps = await plugin.getPlatformCapabilities();
 // supportsMirrorControl, supportsVideoFpsControl,
 // supportsVideoBitrateControl, supportsAudioBitrateControl,
-// supportsCameraControls (macOS): true or false
+// supportsCameraControls: true or false
 ```
 
 ## Limitations
@@ -451,7 +462,7 @@ final caps = await plugin.getPlatformCapabilities();
 Not supported on desktop. These calls do nothing or throw:
 
 - Flash and torch
-- Exposure and focus points (for exposure by hand on macOS, see
+- Exposure and focus points (for exposure by hand, see
   [image controls](#exposure-gain-and-other-image-controls))
 - Zoom beyond 1.0x
 - Device orientation changes
