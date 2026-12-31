@@ -179,8 +179,9 @@ jobs:
 
   # Pure C++ unit tests for the pixel helpers behind the image stream (issue
   # #9): channel order, stride/bottom-up handling, and stream-vs-texture
-  # ordering; for the Windows media type choice behind MediaSettings.fps; and
-  # for the row mirroring of the Windows mirror effect (setMirror).
+  # ordering; for the Windows media type choice behind MediaSettings.fps; for
+  # the row mirroring of the Windows mirror effect (setMirror); and for the
+  # rules behind Windows camera controls (setCameraControl).
   # No Flutter or camera needed.
   test-native-linux:
     runs-on: ubuntu-latest
@@ -207,6 +208,12 @@ jobs:
             test/native/windows_mirror_utils_test.cc \
             -o windows_mirror_utils_test
           ./windows_mirror_utils_test
+          g++ -std=c++17 -Wall -Wextra -Werror -Wconversion \
+            -fsanitize=address,undefined -fno-sanitize-recover=all -pthread \
+            -Iwindows -Itest/native \
+            test/native/windows_camera_controls_test.cc \
+            -o windows_camera_controls_test
+          ./windows_camera_controls_test
           for t in linux windows; do
             g++ -std=c++17 -Wall -Wextra -Werror -Wconversion \
               -fsanitize=address,undefined -fno-sanitize-recover=all \
@@ -252,7 +259,9 @@ jobs:
           cl /nologo /std:c++17 /W4 /WX /EHsc /utf-8 /Iwindows /Itest\native test\native\capture_format_chooser_test.cc /Fe:windows_capture_format_chooser_test.exe || exit /b 1
           windows_capture_format_chooser_test.exe || exit /b 1
           cl /nologo /std:c++17 /W4 /WX /EHsc /utf-8 /Iwindows /Itest\native test\native\windows_mirror_utils_test.cc /Fe:windows_mirror_utils_test.exe || exit /b 1
-          windows_mirror_utils_test.exe
+          windows_mirror_utils_test.exe || exit /b 1
+          cl /nologo /std:c++17 /W4 /WX /EHsc /utf-8 /Iwindows /Itest\native test\native\windows_camera_controls_test.cc /Fe:windows_camera_controls_test.exe || exit /b 1
+          windows_camera_controls_test.exe
       # /O2, as CMake builds Windows release apps and plugins.
       - name: Time the yuv420 (NV12) stream conversion
         shell: cmd
@@ -498,8 +507,10 @@ jobs:
   # fake camera a red | blue picture (CAMERA_DESKTOP_FAKE_CAMERA_PATTERN) and
   # checks frames, photos and recordings are mirrored by default, unmirrored
   # with CameraDesktopSettings.mirror false, and follow setMirror, in YUY2 and
-  # again in motion JPEG (CAMERA_DESKTOP_FAKE_CAMERA_MJPG). Last, what can be
-  # checked of microphone selection without a microphone.
+  # again in motion JPEG (CAMERA_DESKTOP_FAKE_CAMERA_MJPG). Another sets the
+  # fake camera's controls (setCameraControl) and checks that dispose sets them
+  # back, as does closing the app, in four ways. Last, what can be checked of
+  # microphone selection without a microphone.
   test-windows-stream-e2e:
     runs-on: windows-latest
     timeout-minutes: 30
@@ -507,6 +518,7 @@ jobs:
       CAMERA_DESKTOP_FAKE_CAMERA: "1"
       CAMERA_DESKTOP_LOG: "1"
       CAMERA_DESKTOP_FAKE_CAMERA_CONTROL_LOG: ${{ github.workspace }}\fake-camera-control.log
+      CAMERA_DESKTOP_FAKE_CAMERA_CONTROLS_LOG: ${{ github.workspace }}\fake-camera-controls.log
     steps:
       - uses: actions/checkout@v5
       - uses: subosito/flutter-action@v2
@@ -563,6 +575,55 @@ jobs:
           # Two fixedFrameRate sessions: each turns it off and sets it back.
           [ "$(cat "$log")" = "$(printf 'auto exposure priority set to %s\n' 0 1 0 1)" ] \
             || { echo "::error::the fake camera's auto exposure priority was not turned off and set back twice"; exit 1; }
+      - name: Run the camera controls integration test
+        shell: bash
+        run: |
+          set -o pipefail
+          cd example
+          flutter test integration_test/camera_controls_windows_test.dart \
+            -d windows --dart-define=CAMERA_CONTROLS_TEST=windows-fake -v 2>&1 \
+            | tee ../e2e-camera-controls.log | grep -E "camera-controls|tests? passed|failed|Error|Exception"
+      - name: Check closing the app sets the camera controls back
+        shell: pwsh
+        run: |
+          Set-Location example
+          flutter build windows --debug --target=integration_test/camera_controls_windows_test.dart --dart-define=CAMERA_CONTROLS_TEST=close
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $exe = (Get-ChildItem build\windows\x64\runner\Debug\*.exe)[0].FullName
+          foreach ($how in 'no-camera', 'camera', 'busy', 'dispose') {
+            $log = "$env:GITHUB_WORKSPACE\close-$how.log"
+            $env:CAMERA_DESKTOP_FAKE_CAMERA_CONTROLS_LOG = $log
+            $env:CAMERA_CONTROLS_CLOSE = $how
+            $app = Start-Process $exe -PassThru -RedirectStandardError "$log.stderr"
+            $null = $app.Handle  # keeps the exit code
+            $deadline = (Get-Date).AddSeconds(90)
+            while (-not ((Test-Path $log) -and (Select-String -Quiet 'app ready' $log)) -and (Get-Date) -lt $deadline) {
+              Start-Sleep -Milliseconds 200
+            }
+            # As the window's close button does.
+            while (-not $app.CloseMainWindow() -and (Get-Date) -lt $deadline) {
+              Start-Sleep -Milliseconds 200
+              $app.Refresh()
+            }
+            if (-not $app.WaitForExit(30000)) {
+              Get-Content "$log.stderr" -Tail 60
+              Stop-Process -Id $app.Id
+              Write-Output "::error::$how : the app did not close"
+              exit 1
+            }
+            $lines = @(Get-Content $log)
+            "$how : exit code $($app.ExitCode), $($lines.Count) lines, the last: $($lines[-8..-1] -join ', ')"
+            $changed = $lines[0..3] -join ', '
+            $restored = $lines[-3..-1] -join ', '
+            if ($app.ExitCode -ne 0 -or
+                $changed -ne 'exposure -6, exposure -9, gain 10, app ready' -or
+                $restored -ne 'exposure -6, gain 64, exposure auto' -or
+                ($how -ne 'busy' -and $lines.Count -ne 7)) {
+              Get-Content "$log.stderr" -Tail 60
+              Write-Output "::error::$how : closing the app did not set the camera controls back"
+              exit 1
+            }
+          }
       - name: Run the resolution preset integration test
         shell: bash
         env:
@@ -626,6 +687,7 @@ jobs:
           grep -E "camera_desktop/windows|stream-format-test|error C[0-9]|error LNK|warning C[0-9]" e2e.log | tail -120 || true
           grep -E "camera_desktop/windows|yuv420-test|error C[0-9]|error LNK|warning C[0-9]" e2e-yuv420.log | tail -120 || true
           grep -E "camera_desktop/windows|capture-format|error C[0-9]|error LNK|warning C[0-9]" e2e-capture-format.log | tail -200 || true
+          grep -E "camera_desktop/windows|camera-controls|error C[0-9]|error LNK|warning C[0-9]" e2e-camera-controls.log | tail -200 || true
           grep -E "camera_desktop/windows|preset-size|error C[0-9]|error LNK|warning C[0-9]" e2e-preset-size.log | tail -200 || true
           grep -E "camera_desktop/windows|mirror-pattern|error C[0-9]|error LNK|warning C[0-9]" e2e-mirror.log | tail -200 || true
           grep -E "camera_desktop/windows|mirror-pattern|error C[0-9]|error LNK|warning C[0-9]" e2e-mirror-mjpg.log | tail -200 || true

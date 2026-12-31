@@ -12,6 +12,7 @@
 #include <cstring>
 #include <sstream>
 
+#include "camera_control_device.h"
 #include "capture_formats.h"
 #include "fake_camera_source.h"
 #include "frame_rate_selection.h"
@@ -222,11 +223,13 @@ std::string CameraStateStr(CameraState s) {
 Camera::Camera(int camera_id, flutter::TextureRegistrar* texture_registrar,
                flutter::MethodChannel<flutter::EncodableValue>* channel,
                CameraConfig config,
-               PlatformTaskPoster platform_task_poster)
+               PlatformTaskPoster platform_task_poster,
+               std::function<void()> restore_controls)
     : camera_id_(camera_id),
       texture_registrar_(texture_registrar),
       channel_(channel),
       platform_task_poster_(std::move(platform_task_poster)),
+      restore_controls_(std::move(restore_controls)),
       config_(std::move(config)) {}
 
 Camera::~Camera() {
@@ -379,6 +382,9 @@ HRESULT Camera::CreateCaptureEngine() {
   if (FAILED(hr)) return hr;
 
   ComPtr<IMFMediaSource> video_source;
+  // Not while a camera control request has the camera open.
+  std::unique_lock<std::mutex> camera_lock =
+      camera_controls::LockCamera(config_.symbolic_link);
 #ifdef CAMERA_DESKTOP_FAKE_CAMERA
   if (config_.symbolic_link == kFakeCameraSymbolicLink) {
     hr = CreateFakeCameraSource(&video_source);
@@ -391,6 +397,16 @@ HRESULT Camera::CreateCaptureEngine() {
   }
   DebugLog("init-timing: +" + std::to_string(InitElapsedMs()) +
            "ms after MFCreateDeviceSource (camera opened)");
+  // From here on camera control requests go through this source.
+  camera_controls::AddRunningSource(this, config_.symbolic_link,
+                                    video_source.Get());
+  camera_lock.unlock();
+  if (IsDisposedOrDisposing()) {
+    // DisposeInternal may have removed the source before it was there.
+    camera_controls::RemoveRunningSource(this);
+    video_source->Shutdown();
+    return MF_E_SHUTDOWN;
+  }
 
   // Before the engine starts, so the camera streams at the held rate from its
   // first frame.
@@ -422,6 +438,7 @@ HRESULT Camera::CreateCaptureEngine() {
     if (audio_source) {
       DebugLog("CreateCaptureEngine: audio source acquired successfully");
     } else if (!microphone_id_.empty()) {
+      camera_controls::RemoveRunningSource(this);
       video_source->Shutdown();
       return microphone_unavailable(MF_E_NOT_FOUND);
     } else {
@@ -1207,19 +1224,21 @@ void Camera::CompleteInit(bool success, const std::string& error,
 }
 
 void Camera::FailAllPendingResults(const std::string& error) {
-  std::lock_guard<std::mutex> lk(pending_mutex_);
-  if (pending_init_) {
-    pending_init_->Error("disposed", error);
-    pending_init_.reset();
+  using Result = flutter::MethodResult<flutter::EncodableValue>;
+  std::vector<std::shared_ptr<Result>> results;
+  {
+    std::lock_guard<std::mutex> lk(pending_mutex_);
+    for (auto* pending :
+         {&pending_init_, &pending_start_record_, &pending_stop_record_}) {
+      if (*pending) results.push_back(std::move(*pending));
+    }
   }
-  if (pending_start_record_) {
-    pending_start_record_->Error("disposed", error);
-    pending_start_record_.reset();
-  }
-  if (pending_stop_record_) {
-    pending_stop_record_->Error("disposed", error);
-    pending_stop_record_.reset();
-  }
+  if (results.empty()) return;
+  // On the platform thread, which no longer gets to it when the app closes:
+  // the engine that takes the answers is gone by then.
+  platform_task_poster_([results, error]() {
+    for (const auto& result : results) result->Error("disposed", error);
+  }, "failPendingResults");
 }
 
 // ============================================================================
@@ -1748,9 +1767,15 @@ void Camera::DisposeInternal() {
     }
     // While the engine still holds the source open.
     ReleaseFrameRate();
+    restore_controls_();
+    camera_controls::RemoveRunningSource(this);
     capture_engine_.Reset();
   }
+  camera_controls::RemoveRunningSource(this);
   ReleaseFrameRate();
+  // What could not be set back above, or was set before the camera ran, now
+  // through a source of its own. Does nothing when nothing is left.
+  restore_controls_();
 
   preview_sink_.Reset();
   {

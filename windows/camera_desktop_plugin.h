@@ -10,19 +10,23 @@
 #include <mutex>
 
 #include "camera.h"
+#include "camera_control_worker.h"
 
 // Marshals arbitrary work to the Win32 message-loop thread (the Flutter
 // platform thread) via a hidden message-only HWND.  Must be constructed on
-// the platform thread; Post() is thread-safe.
+// the platform thread; Post() is thread-safe. Close(), on the platform thread,
+// drops the tasks that have not run yet and all later ones.
 class TaskDispatcher {
  public:
   TaskDispatcher();
   ~TaskDispatcher();
   void Post(std::function<void()> task, const char* tag = nullptr);
+  void Close();
 
  private:
   static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg,
                                    WPARAM wparam, LPARAM lparam);
+  std::mutex mutex_;
   HWND hwnd_ = nullptr;
   DWORD platform_thread_id_ = 0;
 };
@@ -55,6 +59,15 @@ class CameraDesktopPlugin : public flutter::Plugin {
   void HandleGetPlatformCapabilities(
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
   void HandleAvailableCaptureFormats(
+      const flutter::EncodableMap& args,
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+  void HandleCameraControls(
+      const flutter::EncodableMap& args,
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+  void HandleSetCameraControl(
+      const flutter::EncodableMap& args,
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+  void HandleSetCameraControls(
       const flutter::EncodableMap& args,
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
   void HandleCreate(
@@ -91,6 +104,16 @@ class CameraDesktopPlugin : public flutter::Plugin {
       const flutter::EncodableMap& args,
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
 
+  // Runs |work| with the controls of the camera |args["cameraName"]| on their
+  // thread, and responds with what it returns (null) or its error.
+  using ControlWork = std::function<camera_controls::Error(
+      camera_controls::CameraControls& controls,
+      camera_controls::Device* device, flutter::EncodableValue* reply)>;
+  void RunControlWork(
+      const flutter::EncodableMap& args,
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result,
+      ControlWork work);
+
   // Returns the camera for |args["cameraId"]| or responds with an error.
   std::shared_ptr<Camera> FindCamera(
       const flutter::EncodableMap& args,
@@ -98,12 +121,13 @@ class CameraDesktopPlugin : public flutter::Plugin {
 
   flutter::PluginRegistrarWindows* registrar_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel_;
-  std::unique_ptr<TaskDispatcher> task_dispatcher_;
+  // Shared with the threads that post to it, which can outlive the plugin.
+  std::shared_ptr<TaskDispatcher> task_dispatcher_;
+  std::unique_ptr<camera_controls::Worker> control_worker_;
   mutable std::mutex cameras_mutex_;
   std::map<int, std::shared_ptr<Camera>> cameras_;
   int next_camera_id_ = 1;
   bool should_co_uninitialize_ = false;
-  bool shutting_down_ = false;
 
   static CameraDesktopPlugin* instance_;
 };

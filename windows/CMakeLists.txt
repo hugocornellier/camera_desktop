@@ -8,6 +8,7 @@ set(PLUGIN_NAME "camera_desktop_plugin")
 
 add_library(${PLUGIN_NAME} SHARED
   auto_exposure_priority.cpp
+  camera_control_device.cpp
   camera_desktop_plugin.cpp
   camera.cpp
   camera_texture.cpp
@@ -26,7 +27,7 @@ set_target_properties(${PLUGIN_NAME} PROPERTIES
   CXX_VISIBILITY_PRESET hidden
 )
 
-target_compile_definitions(${PLUGIN_NAME} PRIVATE FLUTTER_PLUGIN_IMPL)
+target_compile_definitions(${PLUGIN_NAME} PRIVATE FLUTTER_PLUGIN_IMPL NOMINMAX)
 
 # TEST ONLY: a fake camera producing solid red frames, so CI machines without
 # a webcam can run the real capture pipeline end to end. Compiled in only when
