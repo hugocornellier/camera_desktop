@@ -78,7 +78,9 @@ class CameraDesktopControlRange {
   /// The largest value.
   final int maximum;
 
-  /// Values are [minimum] plus a multiple of this.
+  /// The step between values, counted from [minimum]. A camera may not have
+  /// every value in between; the nearest one it has is used, and
+  /// [CameraDesktopPlugin.setCameraControl] returns it.
   final int step;
 
   /// The camera's default.
