@@ -1340,8 +1340,16 @@ private final class FakeUvcCamera: UvcTransport {
   /// How many of the next writes report an error, and whether they are
   /// carried out all the same.
   var errors = 0, errorsApply = false
-  /// Refuses the exposure time while auto exposure is on, as many cameras do.
-  private let mode: UInt16 = 0x0102, time: UInt16 = 0x0104
+  /// How many of the next reads get no answer.
+  var missedReads = 0
+  /// Keeps the nearest multiple of this for the gain.
+  var gainStep = 1
+  /// Refuses the exposure time and the white balance temperature while the
+  /// camera sets them itself, as many do: each control, with its mode's
+  /// control and the mode in which it is set by hand.
+  private let manualOnly: [UInt16: (mode: UInt16, manual: Int)] = [
+    0x0104: (0x0102, 1), 0x020A: (0x020B, 0),
+  ]
 
   init(cameraControls: Int = 0b1010, processingControls: Int = 1 << 9 | 1) {
     values = [
@@ -1349,6 +1357,8 @@ private final class FakeUvcCamera: UvcTransport {
       0x0104: [1, 10000, 1, 156, 156],
       0x0204: [0, 190, 1, 140, 140],
       0x0202: [-64, 64, 1, 0, -3],
+      0x020A: [2800, 6500, 10, 4600, 4600],
+      0x020B: [0, 1, 1, 1, 1],
     ]
     func bytes(_ value: Int, _ count: Int) -> [UInt8] {
       (0..<count).map { UInt8(value >> (8 * $0) & 0xFF) }
@@ -1370,6 +1380,10 @@ private final class FakeUvcCamera: UvcTransport {
 
   func get(_ request: UInt8, value: UInt16, index: UInt16, length: Int) -> [UInt8]? {
     reads += 1
+    if missedReads > 0 {
+      missedReads -= 1
+      return nil
+    }
     let place: [UInt8: Int] = [0x82: 0, 0x83: 1, 0x84: 2, 0x87: 3, 0x81: 4]
     guard let v = values[key(value, index)], let i = place[request] else { return nil }
     return (0..<length).map { UInt8(truncatingIfNeeded: v[i] >> (8 * $0)) }
@@ -1377,7 +1391,8 @@ private final class FakeUvcCamera: UvcTransport {
 
   func set(value: UInt16, index: UInt16, data: [UInt8]) -> Bool {
     let key = key(value, index)
-    guard values[key] != nil, key != time || values[mode]?[4] == 1 else { return false }
+    guard values[key] != nil else { return false }
+    if let (mode, manual) = manualOnly[key], values[mode]?[4] != manual { return false }
     let failing = errors > 0
     if failing {
       errors -= 1
@@ -1385,6 +1400,7 @@ private final class FakeUvcCamera: UvcTransport {
     }
     var number = data.enumerated().reduce(0) { $0 | Int($1.element) << (8 * $1.offset) }
     if key == 0x0202, number > 0x7FFF { number -= 0x10000 }
+    if key == 0x0204 { number = (number + gainStep / 2) / gainStep * gainStep }
     values[key]?[4] = number
     writes.append((key, number))
     return !failing
@@ -1470,6 +1486,55 @@ class UvcControlsTests: XCTestCase {
     XCTAssertFalse(controls.answers)
   }
 
+  /// Auto exposure on again before the camera is disposed: it then refuses the
+  /// exposure time, which must be restored all the same.
+  func testRestoresTheExposureTimeAfterAutoExposureIsBackOn() throws {
+    let camera = FakeUvcCamera()
+    let controls = try XCTUnwrap(UvcControls(transport: camera))
+    XCTAssertEqual(try controls.set("autoExposure", to: 0), 0)
+    XCTAssertEqual(try controls.set("exposureTime", to: 80), 80)
+    XCTAssertEqual(try controls.set("autoExposure", to: 1), 1)
+    controls.restore()
+    XCTAssertEqual(camera.values[0x0104]?[4], 156)
+    XCTAssertEqual(camera.values[0x0102]?[4], 8)
+  }
+
+  func testRestoresTheWhiteBalanceAfterItIsAutomaticAgain() throws {
+    let camera = FakeUvcCamera(processingControls: 1 << 6 | 1 << 12)
+    let controls = try XCTUnwrap(UvcControls(transport: camera))
+    XCTAssertThrowsError(try controls.set("whiteBalanceTemperature", to: 3000))
+    XCTAssertEqual(try controls.set("autoWhiteBalance", to: 0), 0)
+    XCTAssertEqual(try controls.set("whiteBalanceTemperature", to: 3000), 3000)
+    XCTAssertEqual(try controls.set("autoWhiteBalance", to: 1), 1)
+    controls.restore()
+    XCTAssertEqual(camera.values[0x020A]?[4], 4600)
+    XCTAssertEqual(camera.values[0x020B]?[4], 1)
+  }
+
+  /// 2 is automatic, 8 sets the time alone; a camera has one or both.
+  func testAutoExposureUsesTheModeTheCameraHas() throws {
+    for (modes, automatic) in [(0b0011, 2), (0b1001, 8), (0b1011, 8)] {
+      let camera = FakeUvcCamera()
+      camera.values[0x0102] = [0, 0, modes, automatic, 1]
+      let controls = try XCTUnwrap(UvcControls(transport: camera))
+      XCTAssertEqual(try controls.set("autoExposure", to: 1), 1)
+      XCTAssertEqual(camera.values[0x0102]?[4], automatic)
+    }
+    for modes in [0b0001, 0b1000] {  // nothing to switch between
+      let camera = FakeUvcCamera()
+      camera.values[0x0102] = [0, 0, modes, modes, modes]
+      let controls = try XCTUnwrap(UvcControls(transport: camera))
+      XCTAssertFalse(controls.ranges().contains { $0.name == "autoExposure" })
+    }
+  }
+
+  func testReturnsTheValueTheCameraKept() throws {
+    let camera = FakeUvcCamera()
+    camera.gainStep = 20
+    let controls = try XCTUnwrap(UvcControls(transport: camera))
+    XCTAssertEqual(try controls.set("gain", to: 67), 60)
+  }
+
   func testDevicesWithoutVideoControlHaveNoControls() {
     let camera = FakeUvcCamera()
     camera.descriptor = [9, 2, 18, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 1, 3, 1, 1, 0]
@@ -1486,5 +1551,110 @@ class UvcControlsTests: XCTestCase {
     for id in ["3F45E80A-0176-46F7-B185-BB9E2C0E82E3", "", "0x12345678", "0xnothex12345"] {
       XCTAssertNil(UvcCameras.usbAddress(ofUniqueId: id), id)
     }
+  }
+}
+
+/// The camera controls through the method channel's handler, as Dart calls it.
+class CameraControlCallTests: XCTestCase {
+
+  private let camera = FakeUvcCamera()
+  /// How often the USB device was looked for.
+  private var opened = 0
+  private lazy var plugin: CameraDesktopPlugin = {
+    let plugin = CameraDesktopPlugin(
+      textureRegistry: MethodChannelFallbackNV12Tests.NullTextureRegistry(),
+      methodChannel: FlutterMethodChannel(
+        name: "plugins.flutter.io/camera_desktop",
+        binaryMessenger: MethodChannelFallbackNV12Tests.RecordingMessenger()))
+    plugin.usbCameras = UvcCameras { [unowned self] id in
+      opened += 1
+      return id == "usb" ? camera : nil
+    }
+    return plugin
+  }()
+
+  private func call(_ method: String, _ arguments: [String: Any] = [:],
+                    camera: String = "USB Camera (usb)") -> Any? {
+    let replied = expectation(description: method)
+    var reply: Any?
+    plugin.handle(FlutterMethodCall(
+      methodName: method,
+      arguments: arguments.merging(["cameraName": camera]) { given, _ in given })
+    ) { reply = $0; replied.fulfill() }
+    wait(for: [replied], timeout: 10)
+    return reply
+  }
+
+  private func set(_ controls: [String], _ values: [Int]) -> Any? {
+    call("setCameraControls", ["controls": controls, "values": values])
+  }
+
+  func testListsTheControls() throws {
+    let list = try XCTUnwrap(call("cameraControls") as? [[String: Any]])
+    XCTAssertEqual(
+      list.map { $0["control"] as? String },
+      ["exposureTime", "gain", "brightness", "autoExposure"])
+    XCTAssertEqual(list.first as NSDictionary?, [
+      "control": "exposureTime", "minimum": 1, "maximum": 10000, "step": 1,
+      "defaultValue": 156, "value": 156,
+    ])
+    let capabilities = call("getPlatformCapabilities") as? [String: Any]
+    XCTAssertEqual(capabilities?["supportsCameraControls"] as? Bool, true)
+  }
+
+  func testACameraThatIsNotUsbHasNoControls() throws {
+    let builtIn = "Camera (3F45E80A-0176-46F7-B185-BB9E2C0E82E3)"
+    XCTAssertEqual((call("cameraControls", camera: builtIn) as? [Any])?.count, 0)
+    let error = call("setCameraControl", ["control": "gain", "value": 5], camera: builtIn)
+    XCTAssertEqual((error as? FlutterError)?.code, "camera_control_unavailable")
+  }
+
+  func testSetsOneAndRepliesWithItsValue() {
+    XCTAssertEqual(call("setCameraControl", ["control": "gain", "value": 60]) as? Int, 60)
+  }
+
+  func testSetsSeveralInOrder() {
+    XCTAssertNil(set(["autoExposure", "exposureTime"], [0, 100]))
+    XCTAssertEqual(camera.writes.map(\.0), [0x0102, 0x0104])
+    XCTAssertEqual(camera.writes.map(\.1), [1, 100])
+    // Without reading them back: one read, whether the camera answers.
+    camera.reads = 0
+    XCTAssertNil(set(["exposureTime"], [200]))
+    XCTAssertEqual(camera.reads, 1)
+    XCTAssertEqual(camera.values[0x0104]?[4], 200)
+  }
+
+  func testWhatCameBeforeAFailureStaysSet() throws {
+    let error = try XCTUnwrap(set(["gain", "brightness", "autoExposure"], [60, 65, 0]) as? FlutterError)
+    XCTAssertEqual(error.code, "camera_control_out_of_range")
+    XCTAssertEqual(error.message, "65 is outside the range of brightness")
+    XCTAssertEqual(camera.writes.map(\.1), [60], "nothing after it is sent")
+  }
+
+  func testErrorCodes() {
+    func code(_ control: String, _ value: Int) -> String? {
+      (call("setCameraControl", ["control": control, "value": value]) as? FlutterError)?.code
+    }
+    XCTAssertEqual(code("contrast", 5), "camera_control_unavailable")
+    XCTAssertEqual(code("gain", 191), "camera_control_out_of_range")
+    XCTAssertEqual(code("exposureTime", 80), "camera_control_failed")
+    XCTAssertEqual((set(["gain"], []) as? FlutterError)?.code, "invalid_args")
+  }
+
+  /// A camera can miss a request; what to restore must not be forgotten then.
+  func testRestoresAfterAMissedAnswerWhenTheAppCloses() {
+    XCTAssertNil(set(["gain"], [60]))
+    camera.missedReads = 1
+    XCTAssertNil(set(["gain"], [70]))
+    XCTAssertEqual(opened, 1)
+    plugin.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+    XCTAssertEqual(camera.values[0x0204]?[4], 140)
+  }
+
+  func testACameraPluggedInAgainIsFoundAgain() {
+    XCTAssertNil(set(["gain"], [60]))
+    camera.missedReads = 3
+    XCTAssertNil(set(["gain"], [70]))
+    XCTAssertEqual(opened, 2)
   }
 }
