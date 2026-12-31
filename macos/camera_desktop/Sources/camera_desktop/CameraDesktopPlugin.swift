@@ -15,6 +15,12 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
 
     /// The controls of USB cameras; tests replace it.
     var usbCameras = UvcCameras.shared
+    /// The cameras whose controls were set through this plugin: those it
+    /// restores. Other engines in the app have their own plugin and cameras.
+    private var controlledCameras: Set<String> = []
+    /// Set when the app closes: requests for controls that wait then are
+    /// dropped, so that restoring comes at once.
+    private let closing = StopFlag()
 
     init(textureRegistry: FlutterTextureRegistry, methodChannel: FlutterMethodChannel) {
         self.textureRegistry = textureRegistry
@@ -62,7 +68,8 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
             ImageStreamHandleBridge.releaseHandles(forCameraId: cameraId)
             session.dispose()
         }
-        usbCameras.restore()
+        closing.set()
+        usbCameras.restoreAndWait(controlledCameras)
     }
 
     public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -188,7 +195,7 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
                                 details: nil))
             return
         }
-        usbCameras.with(deviceId) { controls in
+        usbCameras.with(deviceId, unless: closing) { controls in
             let list = controls?.ranges().map(\.map) ?? []
             DispatchQueue.main.async { result(list) }
         }
@@ -204,7 +211,7 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
             return
         }
         withControls(call: call, result: result) { controls in
-            try self.naming(control, value) { try controls.set(control, to: value) }
+            try Self.naming(control, value) { try controls.set(control, to: value) }
         }
     }
 
@@ -217,9 +224,12 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
                                 details: nil))
             return
         }
-        withControls(call: call, result: result) { controls in
+        withControls(call: call, result: result) { [closing] controls in
             for (control, value) in zip(names, values) {
-                try self.naming(control, value) { _ = try controls.send(control, value) }
+                try Self.naming(control, value) {
+                    if closing.isSet { throw UvcControls.Failure.refused }
+                    try controls.send(control, value)
+                }
             }
             return nil
         }
@@ -232,13 +242,15 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
         let cause: Error
     }
 
-    private func naming<T>(_ control: String, _ value: Int, _ work: () throws -> T) throws -> T {
+    private static func naming<T>(_ control: String, _ value: Int, _ work: () throws -> T) throws -> T {
         do { return try work() } catch {
             throw ControlFailure(control: control, value: value, cause: error)
         }
     }
 
-    /// Replies with what [work] returns for the camera's controls.
+    /// Replies with what [work] returns for the camera's controls, which it
+    /// may set. [work] must not hold the plugin: it would then be freed on the
+    /// cameras' queue when the engine goes away meanwhile.
     private func withControls(call: FlutterMethodCall, result: @escaping FlutterResult,
                               _ work: @escaping (UvcControls) throws -> Any?) {
         guard let name = (call.arguments as? [String: Any])?["cameraName"] as? String,
@@ -248,7 +260,8 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
                                 details: nil))
             return
         }
-        usbCameras.with(deviceId) { controls in
+        controlledCameras.insert(deviceId)
+        usbCameras.with(deviceId, unless: closing) { controls in
             var reply: Any?
             do {
                 guard let controls = controls else { throw UvcControls.Failure.unavailable }
@@ -472,8 +485,14 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
 
         ImageStreamHandleBridge.releaseHandles(forCameraId: cameraId)
         session?.dispose()
-        if let deviceId = session?.deviceId { usbCameras.restore(deviceId) }
-        result(nil)
+        guard let deviceId = session?.deviceId, controlledCameras.contains(deviceId) else {
+            result(nil)
+            return
+        }
+        // Not on this thread: the cameras may be busy with other requests.
+        usbCameras.restore(deviceId) {
+            DispatchQueue.main.async { result(nil) }
+        }
     }
 
     // MARK: - Helpers
