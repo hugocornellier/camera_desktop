@@ -196,8 +196,9 @@ class CameraDesktopPlugin extends CameraPlatform {
   /// The image controls [camera] has, such as its exposure time, with their
   /// ranges and present values, in the order of [CameraDesktopControl].
   ///
-  /// Only on macOS for now, and there only for USB cameras: empty for other
-  /// cameras and on other platforms. A sandboxed macOS app needs the
+  /// Empty for a camera without any. On macOS only USB cameras have them, on
+  /// Linux V4L2 cameras (not PipeWire ones), and on Windows cameras whose
+  /// driver does. A sandboxed macOS app needs the
   /// `com.apple.security.device.usb` entitlement; without it, the list is
   /// empty too.
   Future<List<CameraDesktopControlRange>> cameraControls(
@@ -230,7 +231,9 @@ class CameraDesktopPlugin extends CameraPlatform {
   ///
   /// The camera keeps the values until it is unplugged, for every app that
   /// uses it, so they are set back to what they were when the camera is
-  /// disposed or the app closes (not when it is killed).
+  /// disposed or the app closes. That doesn't happen when the app is killed or
+  /// ends with `exit()`, nor on Windows with `exitApplication`: wait for the
+  /// camera's `dispose` first.
   ///
   /// Throws a `CameraException`: `camera_control_unavailable` when the camera
   /// or platform doesn't have the control, `camera_control_out_of_range`, or
@@ -265,6 +268,7 @@ class CameraDesktopPlugin extends CameraPlatform {
     CameraDescription camera,
     Map<CameraDesktopControl, int> values,
   ) async {
+    if (values.isEmpty) return;
     try {
       await _channel.invokeMethod<void>('setCameraControls', {
         'cameraName': camera.name,

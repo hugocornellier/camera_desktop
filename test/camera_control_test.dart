@@ -103,6 +103,12 @@ void main() {
     );
   });
 
+  test('setCameraControls without any does nothing', () async {
+    reply((_) => null);
+    await plugin.setCameraControls(camera, {});
+    expect(log, isEmpty);
+  });
+
   test('setCameraControl throws CameraException', () async {
     Matcher fails(String code) =>
         throwsA(isA<CameraException>().having((e) => e.code, 'code', code));

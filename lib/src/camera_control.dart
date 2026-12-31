@@ -9,11 +9,13 @@ import 'camera_desktop_plugin.dart';
 /// same on every camera; the others only have a range.
 enum CameraDesktopControl {
   /// 1 while the camera sets its exposure itself, 0 when it is set by hand.
-  /// Many cameras refuse a new [exposureTime] or [gain] while it is 1.
+  /// While it is 1, a new [exposureTime] is refused, by many cameras a new
+  /// [gain] too.
   autoExposure,
 
   /// How long each frame is exposed, in units of 100 microseconds: 156 is
-  /// 15.6 ms. A time longer than a frame lowers the frame rate.
+  /// 15.6 ms. A time longer than a frame lowers the frame rate. On Windows,
+  /// times are powers of two of a second, and the nearest one is used.
   exposureTime,
 
   /// How much the sensor's signal is amplified: brighter, with more noise.
@@ -35,7 +37,7 @@ enum CameraDesktopControl {
   backlightCompensation,
 
   /// 1 while the camera sets its white balance itself, 0 when it is set by
-  /// hand.
+  /// hand. While it is 1, a new [whiteBalanceTemperature] is refused.
   autoWhiteBalance,
 
   /// The white balance, in kelvins.
