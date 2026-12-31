@@ -50,6 +50,13 @@ final class UvcControls {
     ]
     static let autoExposure = "autoExposure"
 
+    /// The automatic controls, what turns each off, and the controls a camera
+    /// can refuse while it is on.
+    private static let modes: [(name: String, manual: UInt8, values: [String])] = [
+        (autoExposure, 1, ["exposureTime", "gain"]),
+        ("autoWhiteBalance", 0, ["whiteBalanceTemperature"]),
+    ]
+
     /// A control's range and present value.
     struct Range: Equatable {
         let name: String
@@ -129,12 +136,17 @@ final class UvcControls {
         return layout
     }
 
-    /// Whether the camera still answers.
+    /// Whether the camera still answers. Asked again when it doesn't, as a
+    /// camera can miss a request: taken for unplugged, what it was set to
+    /// before would be forgotten, and not restored.
     var answers: Bool {
         for definition in UvcControls.definitions {
-            if let index = index(of: definition) {
-                return read(definition, UvcControls.getCurrent, index) != nil
+            guard let index = index(of: definition) else { continue }
+            for attempt in 0..<3 {
+                if attempt > 0 { Thread.sleep(forTimeInterval: 0.03) }
+                if read(definition, UvcControls.getCurrent, index) != nil { return true }
             }
+            return false
         }
         return false
     }
@@ -215,7 +227,15 @@ final class UvcControls {
 
     /// Sets every control this plugin changed back to what it was.
     func restore() {
-        // A camera refuses the exposure time while it sets it itself.
+        // A camera refuses the exposure time while it sets it itself, so that
+        // is off meanwhile, in case the app has turned it on again.
+        for (mode, manual, values) in UvcControls.modes
+        where originals[mode] != nil && values.contains(where: { originals[$0] != nil }) {
+            guard let definition = UvcControls.definitions.first(where: { $0.name == mode }),
+                  let index = index(of: definition),
+                  current(definition, index) != [manual] else { continue }
+            _ = write(definition, index, [manual])
+        }
         for definition in UvcControls.definitions {
             guard let data = originals[definition.name], let index = index(of: definition) else { continue }
             _ = write(definition, index, data)
@@ -246,10 +266,18 @@ final class UvcControls {
 /// The controls of every USB camera asked for, by its AVFoundation unique ID.
 /// Requests run one after another, off the main thread.
 final class UvcCameras {
-    static let shared = UvcCameras()
+    static let shared = UvcCameras { id in
+        usbAddress(ofUniqueId: id).flatMap {
+            UsbDevice(location: $0.location, vendor: $0.vendor, product: $0.product)
+        }
+    }
 
+    /// Finds a camera's USB device, so tests can fake one.
+    private let open: (String) -> UvcTransport?
     private let queue = DispatchQueue(label: "camera_desktop.uvc")
     private var cameras: [String: UvcControls] = [:]
+
+    init(open: @escaping (String) -> UvcTransport?) { self.open = open }
 
     /// The USB location, vendor and product in a USB camera's unique ID
     /// ("0x" and hexadecimal digits, the last eight of them vendor and
@@ -277,12 +305,10 @@ final class UvcCameras {
 
     private func controls(_ uniqueId: String) -> UvcControls? {
         // One that no longer answers was unplugged, perhaps plugged in again.
-        // (One request: each takes up to a frame's time.)
+        // (One request, when it answers: each takes up to a frame's time.)
         if let known = cameras[uniqueId], known.answers { return known }
         cameras[uniqueId] = nil
-        guard let address = UvcCameras.usbAddress(ofUniqueId: uniqueId),
-              let device = UsbDevice(location: address.location, vendor: address.vendor,
-                                     product: address.product),
+        guard let device = open(uniqueId),
               let controls = UvcControls(transport: device) else { return nil }
         cameras[uniqueId] = controls
         return controls

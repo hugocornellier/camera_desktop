@@ -13,6 +13,9 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
     private let textureRegistry: FlutterTextureRegistry
     private let methodChannel: FlutterMethodChannel
 
+    /// The controls of USB cameras; tests replace it.
+    var usbCameras = UvcCameras.shared
+
     init(textureRegistry: FlutterTextureRegistry, methodChannel: FlutterMethodChannel) {
         self.textureRegistry = textureRegistry
         self.methodChannel = methodChannel
@@ -59,7 +62,7 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
             ImageStreamHandleBridge.releaseHandles(forCameraId: cameraId)
             session.dispose()
         }
-        UvcCameras.shared.restore()
+        usbCameras.restore()
     }
 
     public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -185,7 +188,7 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
                                 details: nil))
             return
         }
-        UvcCameras.shared.with(deviceId) { controls in
+        usbCameras.with(deviceId) { controls in
             let list = controls?.ranges().map(\.map) ?? []
             DispatchQueue.main.async { result(list) }
         }
@@ -245,7 +248,7 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
                                 details: nil))
             return
         }
-        UvcCameras.shared.with(deviceId) { controls in
+        usbCameras.with(deviceId) { controls in
             var reply: Any?
             do {
                 guard let controls = controls else { throw UvcControls.Failure.unavailable }
@@ -469,7 +472,7 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
 
         ImageStreamHandleBridge.releaseHandles(forCameraId: cameraId)
         session?.dispose()
-        if let deviceId = session?.deviceId { UvcCameras.shared.restore(deviceId) }
+        if let deviceId = session?.deviceId { usbCameras.restore(deviceId) }
         result(nil)
     }
 

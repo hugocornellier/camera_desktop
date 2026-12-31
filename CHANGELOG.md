@@ -1,3 +1,11 @@
+## 3.2.0
+
+### Features
+
+* macOS: read and set the exposure, gain and other image controls of USB cameras (#42). `CameraDesktopPlugin.cameraControls(camera)` lists the controls a camera has (`CameraDesktopControlRange`: range, step, default and present value), `setCameraControl` sets one and returns the value the camera then reports, and `setCameraControls` sets several without reading them back, for changing quickly between two exposures. They work before and while the camera runs. What was changed is set back when the camera is disposed or the app closes. Nothing is sent to a camera unless the app sets a control.
+  * The list is empty for built-in cameras and Continuity Camera, and a sandboxed app needs the `com.apple.security.device.usb` entitlement.
+  * `getPlatformCapabilities()` returns `supportsCameraControls`.
+
 ## 3.1.0
 
 ### Features
