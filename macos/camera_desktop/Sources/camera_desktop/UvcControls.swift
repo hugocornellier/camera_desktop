@@ -11,6 +11,8 @@ protocol UvcTransport: AnyObject {
     func get(_ request: UInt8, value: UInt16, index: UInt16, length: Int) -> [UInt8]?
     /// Writes [data] (`SET_CUR`); false when the camera refuses.
     func set(value: UInt16, index: UInt16, data: [UInt8]) -> Bool
+    /// Whether the device was unplugged. Asks the device itself nothing.
+    var isGone: Bool { get }
 }
 
 /// The image controls of a USB camera (USB Video Class): exposure, gain and
@@ -50,11 +52,11 @@ final class UvcControls {
     ]
     static let autoExposure = "autoExposure"
 
-    /// The automatic controls, what turns each off, and the controls a camera
-    /// can refuse while it is on.
-    private static let modes: [(name: String, manual: UInt8, values: [String])] = [
-        (autoExposure, 1, ["exposureTime", "gain"]),
-        ("autoWhiteBalance", 0, ["whiteBalanceTemperature"]),
+    /// The automatic controls: the bits that are set while each is on, what
+    /// turns it off, and the control that the camera then chooses itself.
+    private static let modes: [(name: String, on: UInt8, manual: UInt8, value: String)] = [
+        (autoExposure, 0b1010, 1, "exposureTime"),
+        ("autoWhiteBalance", 0xFF, 0, "whiteBalanceTemperature"),
     ]
 
     /// A control's range and present value.
@@ -95,6 +97,11 @@ final class UvcControls {
     private var originals: [String: [UInt8]] = [:]
     /// The ranges read when a control was first set.
     private var limits: [String: Range] = [:]
+    /// The requests that got no answer in three attempts. They are made once
+    /// from then on, as the camera may never answer them.
+    private var unanswered: Set<UInt32> = []
+    /// When to stop asking again. See [begin].
+    private var deadline = DispatchTime.distantFuture
 
     init?(transport: UvcTransport) {
         guard let descriptor = transport.configurationDescriptor(),
@@ -136,19 +143,20 @@ final class UvcControls {
         return layout
     }
 
-    /// Whether the camera still answers. Asked again when it doesn't, as a
-    /// camera can miss a request: taken for unplugged, what it was set to
-    /// before would be forgotten, and not restored.
-    var answers: Bool {
-        for definition in UvcControls.definitions {
-            guard let index = index(of: definition) else { continue }
-            for attempt in 0..<3 {
-                if attempt > 0 { Thread.sleep(forTimeInterval: 0.03) }
-                if read(definition, UvcControls.getCurrent, index) != nil { return true }
-            }
-            return false
-        }
-        return false
+    /// Whether the camera was unplugged.
+    var isGone: Bool { transport.isGone }
+
+    /// Starts a job of several requests. A camera that hangs takes long for
+    /// every one, so after two seconds none is repeated.
+    func begin() { deadline = .now() + 2 }
+
+    private var isLate: Bool { DispatchTime.now() >= deadline }
+
+    /// Whether to try again after [attempt]; waits a moment before that.
+    private func again(after attempt: Int, of attempts: Int = 3) -> Bool {
+        if attempt == attempts || isLate || isGone { return false }
+        Thread.sleep(forTimeInterval: 0.03)
+        return true
     }
 
     /// Every control the camera has and answers for.
@@ -196,14 +204,21 @@ final class UvcControls {
         guard value >= range.minimum, value <= range.maximum else { throw Failure.outOfRange }
         var raw = value
         if name == UvcControls.autoExposure {
-            let modes = read(definition, UvcControls.getResolution, index) ?? 0
             // Aperture priority (8) sets the time alone, auto (2) also an iris.
-            raw = value == 0 ? 1 : modes & 8 != 0 ? 8 : 2
+            if value == 0 {
+                raw = 1
+            } else if let modes = read(definition, UvcControls.getResolution, index) {
+                raw = modes & 8 != 0 ? 8 : 2
+            } else {
+                throw Failure.refused
+            }
         }
-        if originals[name] == nil {
-            guard let before = current(definition, index) else { throw Failure.unavailable }
-            originals[name] = before
+        // Not every camera refuses the value while it chooses it itself: some
+        // ignore it, or keep it for later.
+        if let mode = UvcControls.modes.first(where: { $0.value == name }), isOn(mode.name, mode.on) {
+            throw Failure.refused
         }
+        guard remember(definition, index) else { throw Failure.refused }
         let data = (0..<definition.length).map { UInt8(truncatingIfNeeded: raw >> (8 * $0)) }
         guard write(definition, index, data) else { throw Failure.refused }
         return (definition, index)
@@ -212,35 +227,81 @@ final class UvcControls {
     /// Writes a value. Some cameras report an error now and then although they
     /// took the value, or take it when asked again.
     private func write(_ definition: Definition, _ index: UInt16, _ data: [UInt8]) -> Bool {
-        for attempt in 0..<3 {
-            if attempt > 0 { Thread.sleep(forTimeInterval: 0.03) }
+        var attempt = 0
+        repeat {
+            attempt += 1
             if transport.set(value: selector(definition), index: index, data: data)
-                || current(definition, index) == data { return true }
-        }
+                || ask(definition, UvcControls.getCurrent, index) == data { return true }
+        } while again(after: attempt)
         return false
     }
 
-    private func current(_ definition: Definition, _ index: UInt16) -> [UInt8]? {
-        transport.get(UvcControls.getCurrent, value: selector(definition), index: index,
-                      length: definition.length)
+    /// Whether an automatic mode is on. Not when the camera lacks it, or
+    /// doesn't tell: then it is up to the camera to refuse a value.
+    private func isOn(_ mode: String, _ bits: UInt8) -> Bool {
+        guard let definition = UvcControls.definitions.first(where: { $0.name == mode }),
+              let index = index(of: definition),
+              let now = get(definition, UvcControls.getCurrent, index) else { return false }
+        return now[0] & bits != 0
     }
 
-    /// Sets every control this plugin changed back to what it was.
-    func restore() {
-        // A camera refuses the exposure time while it sets it itself, so that
-        // is off meanwhile, in case the app has turned it on again.
-        for (mode, manual, values) in UvcControls.modes
-        where originals[mode] != nil && values.contains(where: { originals[$0] != nil }) {
-            guard let definition = UvcControls.definitions.first(where: { $0.name == mode }),
-                  let index = index(of: definition),
-                  current(definition, index) != [manual] else { continue }
-            _ = write(definition, index, [manual])
+    /// Keeps what a control is now, to restore it, unless it was changed
+    /// before. False when the camera doesn't tell.
+    private func remember(_ definition: Definition, _ index: UInt16) -> Bool {
+        if originals[definition.name] != nil { return true }
+        guard let now = get(definition, UvcControls.getCurrent, index) else { return false }
+        originals[definition.name] = now
+        return true
+    }
+
+    private func ask(_ definition: Definition, _ request: UInt8, _ index: UInt16) -> [UInt8]? {
+        transport.get(request, value: selector(definition), index: index, length: definition.length)
+    }
+
+    /// Asks again when there is no answer, as a camera can miss a request.
+    private func get(_ definition: Definition, _ request: UInt8, _ index: UInt16) -> [UInt8]? {
+        let key = UInt32(index) << 16 | UInt32(selector(definition)) | UInt32(request)
+        let attempts = unanswered.contains(key) ? 1 : 3
+        var attempt = 0
+        repeat {
+            attempt += 1
+            if let data = ask(definition, request, index) {
+                unanswered.remove(key)
+                return data
+            }
+        } while again(after: attempt, of: attempts)
+        if attempt == attempts { unanswered.insert(key) }
+        return nil
+    }
+
+    /// Sets every control this plugin changed back to what it was. False when
+    /// the camera refused one: then it can be tried again. A camera that was
+    /// unplugged has forgotten its values, and so does this.
+    @discardableResult
+    func restore() -> Bool {
+        // A camera refuses the exposure time while it chooses it itself, so
+        // that is off meanwhile: this app, or another one, may have turned it
+        // on again. It is restored last, to what it is now if only another app
+        // changed it. The gain can be refused too, when this app changed both.
+        for mode in UvcControls.modes {
+            let needed = originals[mode.value] != nil
+                || (mode.name == UvcControls.autoExposure
+                    && originals[mode.name] != nil && originals["gain"] != nil)
+            guard needed, isOn(mode.name, mode.on),
+                  let definition = UvcControls.definitions.first(where: { $0.name == mode.name }),
+                  let index = index(of: definition), remember(definition, index) else { continue }
+            _ = write(definition, index, [mode.manual])
         }
+        var restored = true
         for definition in UvcControls.definitions {
             guard let data = originals[definition.name], let index = index(of: definition) else { continue }
-            _ = write(definition, index, data)
+            if write(definition, index, data) { continue }
+            if isGone { restored = true; break }
+            restored = false
+            if isLate { break }
         }
-        originals.removeAll()
+        if restored { originals.removeAll() }
+        return restored
     }
 
     private func selector(_ definition: Definition) -> UInt16 { UInt16(definition.selector) << 8 }
@@ -255,8 +316,7 @@ final class UvcControls {
     }
 
     private func read(_ definition: Definition, _ request: UInt8, _ index: UInt16) -> Int? {
-        guard let data = transport.get(request, value: selector(definition), index: index,
-                                       length: definition.length) else { return nil }
+        guard let data = get(definition, request, index) else { return nil }
         let value = data.enumerated().reduce(0) { $0 | Int($1.element) << (8 * $1.offset) }
         let top = 1 << (8 * definition.length - 1)
         return definition.signed && value & top != 0 ? value - 2 * top : value
@@ -275,9 +335,14 @@ final class UvcCameras {
     /// Finds a camera's USB device, so tests can fake one.
     private let open: (String) -> UvcTransport?
     private let queue = DispatchQueue(label: "camera_desktop.uvc")
+    /// Set on [queue] alone, to tell whether the code runs there.
+    private let onQueue = DispatchSpecificKey<Bool>()
     private var cameras: [String: UvcControls] = [:]
 
-    init(open: @escaping (String) -> UvcTransport?) { self.open = open }
+    init(open: @escaping (String) -> UvcTransport?) {
+        self.open = open
+        queue.setSpecific(key: onQueue, value: true)
+    }
 
     /// The USB location, vendor and product in a USB camera's unique ID
     /// ("0x" and hexadecimal digits, the last eight of them vendor and
@@ -288,25 +353,51 @@ final class UvcCameras {
         return (UInt32(all >> 32), UInt16(all >> 16 & 0xFFFF), UInt16(all & 0xFFFF))
     }
 
-    /// Runs [work] with the camera's controls, or nil when it has none.
-    func with(_ uniqueId: String, _ work: @escaping (UvcControls?) -> Void) {
-        queue.async { work(self.controls(uniqueId)) }
-    }
-
-    /// Restores what was changed on one camera, or on all. Waits until done,
-    /// as the app may be closing.
-    func restore(_ uniqueId: String? = nil) {
-        queue.sync {
-            for id in uniqueId.map({ [$0] }) ?? Array(cameras.keys) {
-                cameras.removeValue(forKey: id)?.restore()
-            }
+    /// Runs [work] with the camera's controls, or nil when it has none, or
+    /// when [stop] is set by then.
+    func with(_ uniqueId: String, unless stop: StopFlag? = nil,
+              _ work: @escaping (UvcControls?) -> Void) {
+        queue.async {
+            let controls = stop?.isSet == true ? nil : self.controls(uniqueId)
+            controls?.begin()
+            work(controls)
         }
     }
 
+    /// Restores what was changed on a camera, then calls [done], both off the
+    /// main thread.
+    func restore(_ uniqueId: String, then done: @escaping () -> Void) {
+        queue.async {
+            self.restoreNow(uniqueId)
+            done()
+        }
+    }
+
+    /// Restores what was changed on these cameras. Waits until done, as the
+    /// app may be closing, but not longer than [limit] for a camera that hangs.
+    func restoreAndWait(_ uniqueIds: Set<String>, limit: TimeInterval = 5) {
+        if uniqueIds.isEmpty { return }
+        if DispatchQueue.getSpecific(key: onQueue) == true {  // waiting would never end
+            uniqueIds.forEach(restoreNow)
+            return
+        }
+        let work = DispatchWorkItem { uniqueIds.forEach(self.restoreNow) }
+        queue.async(execute: work)
+        if work.wait(timeout: .now() + limit) == .timedOut {
+            NSLog("[camera_desktop] A camera did not answer, its controls may not be restored")
+        }
+    }
+
+    private func restoreNow(_ uniqueId: String) {
+        guard let camera = cameras[uniqueId] else { return }
+        camera.begin()
+        if camera.restore() { cameras[uniqueId] = nil }
+    }
+
     private func controls(_ uniqueId: String) -> UvcControls? {
-        // One that no longer answers was unplugged, perhaps plugged in again.
-        // (One request, when it answers: each takes up to a frame's time.)
-        if let known = cameras[uniqueId], known.answers { return known }
+        // One that is gone was unplugged, perhaps plugged in again. What it was
+        // set to before is then not for the next one.
+        if let known = cameras[uniqueId], !known.isGone { return known }
         cameras[uniqueId] = nil
         guard let device = open(uniqueId),
               let controls = UvcControls(transport: device) else { return nil }
@@ -315,10 +406,31 @@ final class UvcCameras {
     }
 }
 
+/// Tells work on another thread that it is no longer needed.
+final class StopFlag {
+    private let lock = NSLock()
+    private var value = false
+
+    var isSet: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set() {
+        lock.lock()
+        value = true
+        lock.unlock()
+    }
+}
+
 /// A USB device found by where it is plugged in, asked through IOKit.
 final class UsbDevice: UvcTransport {
     private typealias Interface = UnsafeMutablePointer<UnsafeMutablePointer<IOUSBDeviceInterface182>?>
     private let device: Interface
+    /// Its ID in the I/O Registry: a device that is plugged in again gets
+    /// another one.
+    private let registryId: UInt64
     /// In milliseconds; answers take up to about 90.
     private static let timeLimit: UInt32 = 250
 
@@ -332,16 +444,26 @@ final class UsbDevice: UvcTransport {
                 .takeRetainedValue() as? NSNumber)?.uint32Value
         }
         var found: Interface?
+        var registryId: UInt64 = 0
         while found == nil, case let service = IOIteratorNext(iterator), service != 0 {
             defer { IOObjectRelease(service) }
             if property(service, "locationID") == location,
                property(service, "idVendor") == UInt32(vendor),
-               property(service, "idProduct") == UInt32(product) {
+               property(service, "idProduct") == UInt32(product),
+               IORegistryEntryGetRegistryEntryID(service, &registryId) == KERN_SUCCESS {
                 found = UsbDevice.open(service)
             }
         }
         guard let device = found else { return nil }
         self.device = device
+        self.registryId = registryId
+    }
+
+    var isGone: Bool {
+        let service = IOServiceGetMatchingService(0, IORegistryEntryIDMatching(registryId))
+        guard service != 0 else { return true }
+        IOObjectRelease(service)
+        return false
     }
 
     deinit { _ = device.pointee?.pointee.Release(device) }
