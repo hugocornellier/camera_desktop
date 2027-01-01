@@ -53,8 +53,9 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
         disposeAllSessions()
     }
 
-    /// Called by NSApplication on normal app termination.
-    public func applicationWillTerminate(_ notification: Notification) {
+    /// Called by Flutter's app delegate when the app quits. (On iOS, plugins
+    /// get `applicationWillTerminate` instead, which is never called here.)
+    public func handleWillTerminate(_ notification: Notification) {
         disposeAllSessions()
     }
 

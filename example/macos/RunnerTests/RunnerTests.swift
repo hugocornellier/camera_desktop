@@ -1722,7 +1722,13 @@ class CameraControlCallTests: XCTestCase {
     return plugin
   }
 
-  private let quit = Notification(name: NSApplication.willTerminateNotification)
+  /// Tells the plugin that the app quits as Flutter does, which only calls a
+  /// method with the right name.
+  private func quit(_ plugin: CameraDesktopPlugin) {
+    let registrar = FlutterAppLifecycleRegistrar()
+    registrar.add(plugin)
+    registrar.handleWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+  }
 
   private func call(_ method: String, _ arguments: [String: Any] = [:],
                     camera: String = "USB Camera (usb)") -> Any? {
@@ -1805,7 +1811,7 @@ class CameraControlCallTests: XCTestCase {
     camera.missedReads = 0
     XCTAssertNil(set(["gain"], [70]))
     XCTAssertEqual(opened, 1)
-    plugin.applicationWillTerminate(quit)
+    quit(plugin)
     XCTAssertEqual(camera.values[0x0204]?[4], 140)
   }
 
@@ -1823,7 +1829,7 @@ class CameraControlCallTests: XCTestCase {
       ) { _ in replied.fulfill() }
     }
     let start = Date()
-    plugin.applicationWillTerminate(quit)
+    quit(plugin)
     XCTAssertLessThan(Date().timeIntervalSince(start), 8, "five seconds at most, on a busy Mac more")
     wait(for: [replied], timeout: 20)
   }
@@ -1834,7 +1840,7 @@ class CameraControlCallTests: XCTestCase {
     XCTAssertNil(set(["gain"], [60]))
     XCTAssertNil(set(["gain"], [70]))
     XCTAssertEqual(opened, 1)
-    plugin.applicationWillTerminate(quit)
+    quit(plugin)
     XCTAssertEqual(camera.values[0x0204]?[4], 140)
     XCTAssertEqual(camera.values[0x0102]?[4], 8)
   }
@@ -1847,7 +1853,7 @@ class CameraControlCallTests: XCTestCase {
     camera.values[0x0204]?[4] = 100
     XCTAssertNil(set(["gain"], [70]))
     XCTAssertEqual(opened, 2)
-    plugin.applicationWillTerminate(quit)
+    quit(plugin)
     XCTAssertEqual(camera.values[0x0204]?[4], 100, "its own value, not the other's")
   }
 
@@ -1952,10 +1958,10 @@ class CameraControlCallTests: XCTestCase {
       ) { _ in replied.fulfill() }
       wait(for: [replied], timeout: 10)
     }
-    second.applicationWillTerminate(quit)
+    quit(second)
     XCTAssertEqual(other.values[0x0204]?[4], 140)
     XCTAssertEqual(camera.values[0x0204]?[4], 60)
-    first.applicationWillTerminate(quit)
+    quit(first)
     XCTAssertEqual(camera.values[0x0204]?[4], 140)
   }
 }
