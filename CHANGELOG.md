@@ -1,3 +1,9 @@
+## 3.2.1
+
+### Fixes
+
+* macOS: camera controls that were changed are now set back when the app quits, as documented. Flutter never told the plugin that the app quit, so they stayed changed.
+
 ## 3.2.0
 
 ### Features
